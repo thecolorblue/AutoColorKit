@@ -2,230 +2,217 @@
 
 ## Goal Description
 
-Design and build a cutting-edge, native **Swift 6** automatic video color correction library (**`AutoColorKit`**) for **macOS (14+)** and **iOS (17+)** applications competing with DaVinci Resolve and other professional NLEs.
+Build a native **Swift 6** automatic video color correction library (**AutoColorKit**) for **macOS 14+ and iOS 17+**, suitable for integration into professional NLEs. Prioritize correct color management, conservative automatic correction, temporal stability, editable grades, and bounded streaming memory. Resolve-inspired controls and workflows are design references; exact Resolve rendering equivalence is not assumed.
 
-Taking inspiration from:
-- **DaVinci Resolve**: Color-managed **DaVinci Wide Gamut (DWG) / DaVinci Intermediate (DI)** working space (IDT $\rightarrow$ Working Space $\rightarrow$ Non-Destructive Grade $\rightarrow$ ODT), professional primary controls (Exposure, Contrast, Pivot, Lift/Gamma/Gain, Temp/Tint, Saturation/Vibrance, Shadows/Midtones/Highlights), 3D `.cube` LUTs, shot-to-shot matching, HDR tone/gamut mapping, and skin-tone preservation on the vectorscope I-line.
-- **TechFlipsi/FlipsiColor**: Automatic scene-cut detection for per-scene grading, automatic low-light detection and recovery (multi-tier darkness handling), `.cube` LUT support, and modular, toggleable processing stages with deterministic classical fallbacks.
+The library supports automatic balance, scene-aware low-light correction, reference matching, optional semantic direction, non-destructive primary controls, LUTs, and SDR/HDR delivery. Preserve intentional darkness and colored lighting when evidence for correction is weak. Low-light correction cannot recover clipped or absent information; control noise amplification and report confidence.
 
 ### Confirmed Decisions
-- **Working Color Space**: **DaVinci Wide Gamut (DWG) + DaVinci Intermediate (DI)** (with ACEScg also supported as an optional working/interchange space).
-- **Minimum OS Targets**: **iOS 17.0+ / macOS 14.0+** (Swift 6, Metal 3, modern Vision APIs).
-- **Package Name**: **`AutoColorKit`** (SwiftPM package).
-- **Execution Mode**: Once this plan is approved, all 5 phases will be implemented end-to-end autonomously with full automated verification.
+
+- **Working space:** DaVinci Wide Gamut (DWG) / DaVinci Intermediate (DI), with linear DWG for appropriate operations and ACEScg as an optional interchange space.
+- **Targets:** Swift 6, iOS 17+, macOS 14+. Detect GPU, codec, and optional API capabilities independently of OS version.
+- **Package:** AutoColorKit, distributed with SwiftPM.
+- **Execution:** Once approved for implementation, implement all five phases autonomously, with verification gates in each phase. Record hardware-dependent or manual checks that cannot run; do not claim full verification based only on unit tests.
 
 ---
 
-## DaVinci Wide Gamut (DWG) & HDR Architecture
+## Color and Rendering Contracts
 
-### 1. Scope Impact of Including DWG / DaVinci Intermediate
-Adding **DaVinci Wide Gamut (DWG)** and **DaVinci Intermediate (DI)** as the primary internal working color space adds **~10–15% incremental effort in Phase 1** (roughly +250–350 lines of Swift/Metal + dedicated color-science unit tests), while **simplifying** HDR and Log support across Phases 2–5:
+### 1. Working Space and Luminance Units
 
-| Component | Incremental Scope Added | Why It Pays Off |
-| :--- | :--- | :--- |
-| **`ColorMath.swift` & `ColorPipeline.metal`** | Exact Blackmagic v1.1 `DWG <-> CIE XYZ` 3×3 matrices and `DaVinci Intermediate` OETF / Inverse OETF (`DI_A = 0.0075`, `DI_B = 7.0`, `DI_C = 0.07329248`, `DI_M = 10.44426855`, `DI_LIN_CUT = 0.00262409`, `DI_LOG_CUT = 0.02740668`, 18% grey = `0.336043`). | Encompasses Rec.709, Display P3, Rec.2020, Apple Log, S-Log3, and ACES AP1 without negative/clipped intermediate values. |
-| **Gamut Compression (ODT)** | Smooth chromatic gamut compression when mapping wide DWG colors down into Rec.709 or Display P3. | Prevents harsh clipping or hue shifts on neon signs, stage lights, and saturated LEDs. |
-| **Luminance / Tone Mapping (ODT)** | Parameterized DaVinci-style shoulder roll-off curve for mapping high-dynamic-range scene-linear light to SDR (100 nits) or HDR (1000 / 4000 nits). | Enables seamless cross-delivery (e.g., Apple Log / HDR source $\rightarrow$ Rec.709 SDR or Rec.2020 HDR output) with identical grading feel. |
-| **Color Science Verification** | Round-trip matrix/OETF accuracy tests and out-of-gamut preservation tests. | Guarantees DaVinci Resolve-compatible math and `.cube` LUT interoperability. |
+- Implement published Blackmagic v1.1 DWG/XYZ matrices and DI transfer functions, including their linear branches. DI constants: `A = 0.0075`, `B = 7.0`, `C = 0.07329248`, `M = 10.44426855`, `LIN_CUT = 0.00262409`, `LOG_CUT = 0.02740668`; linear 0.18 encodes to approximately 0.336043.
+- DWG/DI does not define an absolute nits scale. Internal grading values are scene-relative linear DWG, with nominal middle grey 0.18 and reference white 1.0 under the selected normalization. Preserve finite negative and above-one values through intermediate transforms; do not assume every source conversion produces positive channels or clamp to a LUT domain globally.
+- Every input transform declares whether its source is scene-referred or display-referred. PQ decoding yields absolute display luminance; its conversion into the grading domain must use an explicit normalization and rendering assumption. HLG requires a declared reference display peak, surround/system-gamma policy, and OOTF handling. Already rendered SDR also needs an explicit inverse-rendering assumption. Do not label transfer-function inversion alone as recovery of original scene light.
+- `ColorPipelineConfiguration` separates input interpretation, working normalization, creative grade, and output rendering. `OutputConfiguration` contains primaries, transfer function, reference-white nits, peak nits, tone/gamut mapping, and HLG viewing assumptions.
+- Default delivery targets: SDR reference white 100 nits; HDR reference white 203 nits and peak 1000 nits, with configurable peaks such as 4000 nits. In a display-linear normalization where 1.0 equals 203 nits, 10.0 equals 2030 nits, not 10,000. Scene-relative values acquire display luminance through the output rendering transform.
+- Exposure and Bradford white-balance adaptation operate in linear DWG. Contrast, pivot, lift/gamma/gain, and shadows/highlights have explicitly documented DI-domain definitions. Define the operation order, parameter units, identity values, and handling of negative values before implementing strategies.
+- Define Oklab conversion through the appropriate XYZ/white-point transforms, its normalization, and signed-value behavior. Define the display encoding used for vectorscope skin-hue measurements. Losses must not confuse working-space headroom with output clipping.
+- Use documented, independently testable tone/gamut mapping. “DaVinci-style” is an aesthetic objective, not a claim to reproduce proprietary Resolve output transforms.
 
-### 2. End-to-End HDR Handling
-`AutoColorKit` treats HDR as a first-class pipeline citizen rather than an afterthought:
+### 2. Input Profiles and Metadata
+
+`ColorSpaceProfile` describes primaries, white point, transfer function, scene/display reference, YCbCr matrix, range, and any camera encoding variant. A transfer-curve name alone is not a complete input profile.
+
+- Baseline supported combinations: Rec.709 with an explicit transfer interpretation, Display P3, Rec.2020 HLG/PQ, Apple Log with its documented gamut, DWG/DI, and ACEScg with its white-point adaptation.
+- Include S-Log3 with explicit S-Gamut3 or S-Gamut3.Cine, ARRI LogC3 with ARRI Wide Gamut 3 and the applicable EI variant, and Canon Log3 with explicitly supported camera-gamut combinations. Implement and independently test their transfer functions and gamut matrices before exposing a combination as supported. Unimplemented variants return an unsupported-profile error.
+- Read format-description and per-buffer metadata where available. Return detection evidence/confidence and allow an explicit input override. Missing, contradictory, or ambiguous metadata must not silently select an arbitrary camera-log profile. Any caller-selected fallback is recorded in analysis/export diagnostics.
+- Request 10-bit decode for HDR/log sources when supported. Validate actual decoded format, range, bit packing, chroma siting, and attachments. Do not silently fall back to 8-bit HDR processing.
+- For iPhone Dolby Vision Profile 8.4, process the HLG-compatible base layer and deliver standard HLG/PQ. Dolby Vision dynamic-metadata authoring is out of scope; do not preserve stale Dolby Vision metadata after grading.
+
+### 3. LUT Contract
+
+- `LUTDescriptor` declares input/output color spaces and encodings, domain bounds, pipeline placement, interpolation, intensity semantics, and whether the LUT includes an output transform. Generic `.cube` files do not establish all of these semantics; require caller configuration when unknown.
+- Convert into the declared LUT input space and interpret its output accordingly. DWG/DI residual look LUTs operate between primary grading and output rendering. A LUT that includes output rendering must not receive a second ODT.
+- Define explicit out-of-domain behavior: reject, clamp at the LUT boundary with diagnostics, or use a supported shaper/domain mapping. Never silently clamp upstream scene-linear HDR values to [0, 1].
+- Support validated 17³/33³ LUT generation, parsing/writing of supported `.cube` forms, domain metadata, CPU tetrahedral interpolation, and GPU agreement. Unsupported forms receive explicit errors.
+- Reference-transfer decomposition into primary controls is approximate. Measure its residual error; represent the remaining look in a LUT. An Oklab affine transfer cannot generally be represented exactly by RGB primary sliders plus a 3×3 matrix.
+- `exportLUT` requires a selected scene/time or an explicitly constant grade, input/output profiles, domain, and a choice of look-only versus complete transform. Reject requests to encode a changing timeline or spatial/temporal operations in one static LUT. Export a configuration manifest alongside the LUT so another application can reproduce its placement.
+
+### 4. Render and Export Path
 
 ```mermaid
 flowchart LR
-    IN["Input Video\n(8-bit Rec.709 / P3\n10-bit HLG / PQ / Apple Log)"]
-    -->|"Zero-Copy CVMetalTextureCache\n(420YpCbCr10BiPlanar / 8BiPlanar)"| IDT["IDT -> Linear DWG\n(18% Grey = 0.18\nSpeculars > 1.0)"]
-    IDT --> GRADE["Grade in Linear DWG + DI Log\n(Exposure, WB, Contrast @ 0.336,\nLift/Gamma/Gain, 3D LUT)"]
-    GRADE --> TM["HDR/SDR Tone Mapping\n& Gamut Compression"]
-    TM -->|"SDR Target"| SDR["Rec.709 / P3 (8/10-bit)\n100 nits"]
-    TM -->|"HDR Target"| HDR["Rec.2020 HLG / PQ (10-bit HEVC / ProRes)\nBT.2408 Ref White = 203 nits\nPeak = 1000+ nits"]
+    IN["Decoded source + explicit profile"] --> IDT["Input interpretation / normalization"]
+    IDT --> GRADE["Linear DWG and DI primary grade"]
+    GRADE --> LUT["Optional LUT with declared spaces"]
+    LUT --> ODT["Output rendering, tone and gamut mapping"]
+    ODT --> OUT["Encoded SDR or HDR + regenerated metadata"]
 ```
 
-- **Auto-Detection & 10-Bit Zero-Copy Decode**:
-  - Reads `CMFormatDescription` color attachments (`ColorPrimaries`, `TransferFunction`, `YCbCrMatrix`, `MasteringDisplayColorVolume`, `ContentLightLevelInfo`) to auto-identify **Rec.2020 HLG** (including iPhone HDR / Dolby Vision Profile 8.4 base layer), **Rec.2020 PQ (ST 2084)**, **Display P3**, **Rec.709**, and **Apple Log**.
-  - Requests `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` (`x420`) from `AVAssetReader` for 10-bit/HDR assets so highlight detail is never quantized to 8-bit; binds Y (`r16Unorm`) and CbCr (`rg16Unorm`) zero-copy via `CVMetalTextureCache`.
-- **Scene-Linear DWG + DI Grading Math**:
-  - In **Linear DWG** (`float3` in Metal shader registers), diffuse 18% middle grey is `0.18`, diffuse reference white is `1.0`, and HDR specular highlights extend seamlessly above `1.0` (up to `10.0+` / 10,000 nits) with zero clipping.
-  - Exposure and White Balance (Bradford adaptation) operate in **Linear DWG**; Contrast (pivoted at `0.336043`), Lift/Gamma/Gain, Shadows/Highlights, and 3D LUTs operate in **DaVinci Intermediate Log** (which encodes 9+ stops above middle grey cleanly inside `[0, 1]`).
-- **HDR-Aware Proxy Analysis**:
-  - Analysis proxies use `rgba16Float` (half-float, 256×144 × 8 bytes = **294 KB/frame**), keeping memory tiny while preserving specular values `> 1.0` so auto-exposure and highlight-protection loss terms see real HDR headroom.
-  - When targeting **HDR output**, strategies anchor midtones/skin tones relative to **ITU-R BT.2408 reference diffuse white (203 nits)** while leaving specular highlights intact above diffuse white (never flattening HDR into SDR or blowing out the whole frame to 1000 nits).
-- **Cross-Conversion (Tone Mapping & Gamut Mapping)**:
-  - **HDR $\rightarrow$ HDR**: Preserves full dynamic range up to target peak nits (default 1000 nits), compresses out-of-Rec.2020 gamut smoothly, encodes to HLG or PQ (ST 2084).
-  - **HDR $\rightarrow$ SDR**: Smooth luminance shoulder roll-off into 100 nits + chromatic gamut compression into Rec.709/P3 so bright highlights desaturate organically like film.
-  - **SDR $\rightarrow$ HDR**: Places SDR diffuse white cleanly at BT.2408 203 nits with optional gentle specular expansion.
-- **AVFoundation Export & Real-Time EDR Playback**:
-  - `VideoGradeExporter` writes 10-bit HEVC (`kVTProfileLevel_HEVC_Main10_AutoLevel`) or ProRes 422 HQ/4444 with proper `AVVideoColorPropertiesKey` and `CVBufferSetAttachment` color tags (primaries, transfer function, YCbCr matrix).
-  - `MetalVideoCompositor` enables `supportsHDRSourceFrames = true` and `supportsWideColorSourceFrames = true` for native macOS/iOS EDR/HDR scrubbing in `AVPlayer`.
-  - *Note on Dolby Vision*: iPhone Dolby Vision (Profile 8.4) carries an HLG-compatible 10-bit base layer, which `AutoColorKit` decodes, grades, and exports cleanly as 10-bit Rec.2020 HLG or PQ HDR. Re-encoding proprietary Dolby Vision RPU dynamic metadata requires Dolby's licensed SDK and is intentionally out of scope.
+- Use CVMetalTextureCache for supported YCbCr/BGRA input and output surfaces. Aim to fuse grading and transforms without full-resolution intermediate RGB textures; prove the supported paths in Phase 1.
+- Explicitly implement output RGB-to-YCbCr conversion, video/full-range scaling, chroma subsampling/siting, and 10-bit packing for planar encoder surfaces. Select verified output pixel formats and codec combinations; do not assume every encoder accepts every Metal-writable format.
+- `VideoGradeExporter` streams reader → renderer → writer, preserves timing/orientation and compatible audio, handles cancellation/errors, and reports progress. Unsupported audio passthrough requires an explicit transcode policy or a clear error.
+- Write output primaries, transfer, and matrix tags from the output configuration. Recompute or omit content-dependent HDR metadata invalidated by grading; copying source tags alone is not HDR correctness.
+- Offer HEVC Main10 and supported ProRes modes after checking runtime encoder capabilities. Validate the decoded export, not just requested writer settings.
+- `MetalVideoCompositor` declares HDR/wide-color support and negotiates actual source/render-context formats. Validate playback against export on EDR hardware; support flags alone do not establish correct presentation.
 
 ---
 
-## Automation Strategies: Deep Brainstorm & Tradeoff Analysis
+## Analysis and Automatic Strategies
 
-`AutoColorKit` abstracts grading intelligence behind a pluggable `ColorCorrectionStrategy` protocol, letting a pro NLE offer instant auto-balance, deep whole-video optimization, reference matching, and AI-directed grading — or combine them.
+### Scene Detection and Bounded Analysis
 
-```mermaid
-flowchart LR
-    V["Input Video (480p–4K, SDR/HDR/Log)"] --> P["Proxy Extractor (256x144 rgba16Float)"]
-    P --> S["Scene Cut Detector"]
-    S --> A["Frame & Vision Analyzer\n(Histograms, Oklab, Faces, Darkness)"]
-    A --> ST{"ColorCorrectionStrategy"}
-    ST --> L["1. Linear Analytical Fit"]
-    ST --> I["2. Iterative GPU Optimizer"]
-    ST --> M["3. Multimodal LLM Director"]
-    ST --> O["4. Optimal Transport 3D LUT"]
-    ST --> H["5. Scene-Aware Hybrid (Default)"]
-    L & I & M & O & H --> T["Temporal Smoother\n(Per-Scene Keyframe Timeline)"]
-    T --> R["Zero-Copy Metal Render\n(Live Playback or Streaming Export)"]
-```
+- Decode continuously and generate low-resolution cut-detection measurements for every decoded frame in the accuracy mode. Use histogram change with adaptive thresholds and optional feature verification; retain original presentation timestamps.
+- Sample richer 256×144 rgba16Float grading proxies within detected shots, preserving HDR headroom. Bound the active proxy window and per-shot sample reservoir. Persist compact scene summaries/keyframes or spill them to disk for long assets.
+- An optional fast strided mode must report its reduced cut-detection guarantees. Refining suspected intervals can localize detected cuts, but cannot guarantee discovery of a short shot entirely between samples.
+- Treat dissolves, flashes, camera motion, and gradual exposure changes separately from hard cuts. ±1-frame localization applies to specified detectable hard-cut fixtures in accuracy mode; also measure missed cuts and false positives.
+- `AnalyzedScene` includes statistics, sample timestamps, confidence, input interpretation, semantic priors, and references to bounded proxy storage. Whole-video processing must not require all proxies in RAM.
 
-### Strategy 1: Linear / Analytical Single-Pass Solver ("Best Fit Within Parameters")
-- **How it works**: Aggregates per-scene proxy statistics (DI-log & linear luminance percentiles $P_1, P_5, P_{25}, P_{50}, P_{75}, P_{95}, P_{99}$, Oklab moments, Shades-of-Gray illuminant estimate).
-  - *Logical Defaults*: Closed-form mapping of dynamic range to target SDR/HDR diffuse bounds + Bradford chromatic adaptation into Temperature/Tint + midtone contrast/vibrance.
-  - *Target Image*: **Monge-Kantorovich Linear (MKL)** color transfer in Oklab ($\mathbf{x}' = \mathbf{A}(\mathbf{x} - \boldsymbol{\mu}_s) + \boldsymbol{\mu}_t$), projected into editable primary sliders + optional 3×3 matrix.
-- **Pros**: Ultra-fast (< 30 ms/scene), 100% deterministic, offline, fully editable sliders.
-- **Cons**: Cannot juggle nonlinear constraints (e.g., skin-tone protection vs. reference palette) and gray-world assumptions can neutralize intentional color casts (sunsets, neon).
+### Strategy 1: Analytical Baseline
 
-### Strategy 2: Iterative Optimization ("Find the Best Fit Over the Entire Video")
-- **How it works**: Optimizes the 14-parameter `ColorGrade` vector $\theta$ directly across each scene's keyframes (or globally across the whole video) using a **Metal GPU loss kernel** on 256×144 `rgba16Float` proxies:
-  $$\mathcal{L}(\theta) = w_{\text{exp}}\,\mathcal{L}_{\text{exposure}} + w_{\text{wb}}\,\mathcal{L}_{\text{neutral}} + w_{\text{skin}}\,\mathcal{L}_{\text{skin-line}} + w_{\text{clip}}\,\mathcal{L}_{\text{clipping}} + w_{\text{ref}}\,\mathcal{L}_{\text{target}} + w_{\text{temp}}\,\|\theta_s - \theta_{s-1}\|^2$$
-  - Warm-started from Strategy 1, refined via Coordinate Descent / Nelder-Mead / SPSA (~40–80 GPU evaluations = ~80–150 ms/scene on iPhone).
-  - Protects skin tones along the vectorscope I-line using Apple Vision face detections, minimizes Sliced Wasserstein Distance to target images, prevents shadow/highlight clipping, and enforces temporal continuity across shots.
-- **Pros**: Globally optimal tradeoff across competing constraints; outputs clean, editable NLE slider values; works across entire multi-shot videos.
-- **Cons**: ~3–5× slower than linear; still relies on mathematical priors unless paired with semantic scene classification.
+- Aggregate scene-relative luminance and DI percentiles, Oklab moments, illuminant estimates, darkness/noise indicators, and output-aware headroom metrics.
+- Produce a conservative exposure/white-balance/contrast baseline with bounded changes. Low-confidence illuminant estimates reduce correction strength. Darkness tiers modulate exposure and shadow recovery subject to noise and intent constraints.
+- For references, fit an Oklab Monge-Kantorovich linear transfer and project approximately into supported controls. Track approximation error and optionally retain a residual LUT.
+- This strategy is deterministic and offline. Speed is measured separately for analysis and solving; gray-world assumptions are not treated as reliable artistic intent detection.
 
-### Strategy 3: Multimodal LLM / VLM-Guided Grading (No Custom Model Training)
-- **How it works**: Pluggable `ColorAdvisorProvider` protocol (supports Gemini, Claude, OpenAI, or local Apple Foundation Models with zero mandatory SDK lock-in).
-  - Sends a compact **2×2 / 3×3 JPEG contact sheet** (max 768px wide, tone-mapped for VLM viewing) + **structured telemetry JSON** (color space, HDR headroom, percentiles, darkness tier, face presence, baseline linear grade) + optional target reference / user prompt.
-  - Receives structured JSON specifying semantic diagnosis (`sunset`, `nightInterior`, `underwater`, `preserveColorCast`) and bounded `ColorGrade` parameter deltas + human-readable rationale.
-  - Supports an optional 1-pass "Render-and-Refine" critique loop and enforces strict deterministic clamping guardrails + offline fallback.
-- **Pros**: Understands *semantic and artistic intent* (won't neutralize a sunset or turn a moody night scene into daylight); enables natural-language grading.
-- **Cons**: Network latency/cost for cloud VLMs; non-deterministic.
+### Strategy 2: Bounded Iterative Refinement
 
-### Strategy 4: Additional High-Leverage Pro Strategies
-- **4A. Optimal Transport 3D LUT Synthesis + Primary Decomposition**:
-  - Uses Sliced Optimal Transport (Iterative Distribution Transfer) in Oklab to generate a smooth, regularized 33³ (or 17³) `.cube` 3D LUT matching a target reference image.
-  - Decomposes global tone/color into editable primary sliders first, storing only the residual chromatic look in the 3D LUT — giving users both instant Hollywood reference matching and live editable sliders.
-- **4B. On-Device Apple Vision Semantic Priors (Zero Custom Models)**:
-  - Uses built-in `VNClassifyImageRequest` + `VNDetectFaceRectanglesRequest` on keyframes to classify lighting scenes (`sunset`, `night`, `snow`, `underwater`, `stage`) and locate skin regions, dynamically modulating white-balance strength and low-light recovery tiers (inspired by FlipsiColor's 4 darkness levels).
-- **4C. Scene-Aware Hybrid Strategy (Recommended Flagship Default)**:
-  1. Auto-detect input color space & HDR/Log metadata $\rightarrow$ DWG/DI working space.
-  2. Detect scene cuts on proxies (`SceneCutDetector`).
-  3. Extract Vision semantic priors & skin masks per scene.
-  4. Warm-start with Linear Fit $\rightarrow$ refine with GPU Iterative Optimizer (weighted by Vision priors) $\rightarrow$ optionally synthesize Optimal Transport residual 3D LUT for target images.
-  5. Apply intra-scene temporal smoothing (Savitzky-Golay / EMA, hard-reset at scene cuts).
-  6. Optionally layer LLM semantic direction if enabled.
+- Start with a documented 14-scalar optimization subset: exposure, contrast, pivot, temperature, tint, saturation, vibrance, shadows, highlights, scalar master lift/gamma/gain, tone-map knee, and LUT intensity. Fix inactive controls, including LUT intensity when no LUT is present. RGB wheel components and the 3×3 matrix remain editable but outside this initial subset.
+- Define each parameter's units, bounds, normalization, and identity in Core. Evaluate the same transform implementation used for rendering, including the selected output mapping and LUT context.
+- Minimize weighted exposure, neutral-color, confidence-weighted skin, output-clipping, reference-distance, noise-amplification, and within-shot temporal terms. Normalize losses so weight meanings are stable across HDR/SDR targets.
+- Initially use bounded coordinate descent with a fixed evaluation order, a configurable evaluation budget (initial target 40–80 evaluations), improvement tolerance, and early stopping. Alternative Nelder-Mead/SPSA implementations require separate evaluation; stochastic methods use recorded seeds.
+- Return the best validated candidate or the analytical baseline on failure/regression. This is local refinement, not a guarantee of global optimality. Report convergence, confidence, and evaluation counts.
+- Temporal penalties apply only between keyframes in the same shot, with time-aware scaling. Optional cross-shot matching uses appearance constraints between explicitly related shots; equal grade parameters are not a matching objective.
 
-| Strategy | Speed (1 min 4K clip) | Peak RAM | Offline? | Editable Sliders? | Reference Match | Semantic Awareness |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Linear Analytical** | ~0.3s | < 25 MB | Yes | Yes (100%) | Good | Low |
-| **2. Iterative GPU** | ~1.0–2.5s | < 40 MB | Yes | Yes (100%) | Very Good | Medium (Vision faces) |
-| **3. LLM-Guided** | ~3–6s | < 30 MB | Optional | Yes (100%) | Excellent (mood) | **Highest** |
-| **4A. Optimal Transport LUT** | ~0.8s | < 35 MB | Yes | Primaries + LUT | **Highest (palette)** | Low |
-| **4C. Scene-Aware Hybrid** | ~1.5–3s | < 45 MB | Yes | **Yes (100% + LUT)** | **Highest** | **High (Vision)** |
+### Strategy 3: Optional Semantic Advisor
+
+- `ColorAdvisorProvider` accepts structured telemetry and, for image-capable providers, a tone-mapped contact sheet/reference. Support provider-independent adapters and a reference REST implementation without mandatory SDK dependencies.
+- Declare provider capabilities and availability. Optional local model adapters are gated by their actual OS/device/model requirements and supported modalities; the iOS 17/macOS 14 baseline must work without them.
+- Receive validated structured diagnoses, confidence, bounded suggested parameter changes, and rationale. Semantic guidance influences target selection, constraints, and optimization weights before refinement and LUT synthesis.
+- Enforce timeouts, cancellation, schema validation, bounds, and deterministic offline fallback. Semantic output is advisory and can be wrong; it does not guarantee preservation of artistic intent.
+- An optional one-pass render-and-critique loop reruns affected optimization, LUT synthesis, temporal smoothing, and validation. Do not append unchecked deltas to a completed grade.
+
+### Strategy 4: Reference LUT and Vision Priors
+
+- Sliced Optimal Transport in normalized Oklab produces a regularized residual 17³/33³ LUT after primary fitting. Use seeded sampling, bounded sample counts, smoothness constraints, gamut checks, and explicit domain handling. Revalidate after primary edits that invalidate the decomposition.
+- Vision classification supplies confidence-weighted scene priors; define mappings from supported labels and handle unknown classes.
+- `VNDetectFaceRectanglesRequest` supplies face boxes, not skin masks. Add face-landmark-guided candidate regions plus conservative color/texture gating to exclude eyes, hair, and background. Validate across skin tones and lighting; disable or reduce skin losses when mask confidence is inadequate. Do not force all skin pixels onto one hue under intentional colored illumination.
+
+### Default Hybrid Order
+
+1. Resolve input/output contracts and detect shots.
+2. Gather bounded statistics, Vision priors, and candidate skin masks.
+3. Compute an analytical baseline; obtain optional advisor guidance before refinement.
+4. Refine primary controls with the applicable constraints; optionally synthesize a reference residual LUT.
+5. Smooth within shots, resetting at hard cuts. Optional related-shot appearance matching is a separate, explicit stage before final validation.
+6. Re-evaluate the final timeline after smoothing/matching for clipping, noise amplification, intent preservation, and temporal artifacts; retain a validated fallback on regression.
+
+### Performance Targets
+
+No latency, peak-RAM, or “best quality” figures are established benchmarks yet. Record decoding/cut detection, rich analysis, solving, LUT synthesis, advisor latency, playback, and export separately, plus end-to-end totals. Identify device/OS, codec, resolution, frame rate, duration, shot count, sampling policy, thermal state, and cold/warm caches. Use representative low-memory iPhone and Mac profiles before publishing targets. Local strategies are offline and editable; residual LUTs contain color changes that are not fully expressible as sliders.
 
 ---
 
-## Memory-Efficient 480p–4K Pipeline Architecture
+## Streaming Memory and Resource Lifetimes
 
-A single uncompressed 4K `rgba16Float` frame is `3840 × 2160 × 8 = 66.3 MB`. Buffering even a handful of 4K frames triggers Jetsam OOM kills on 3–4 GB iPhones. `AutoColorKit` maintains a **flat memory footprint (< 80–120 MB peak even on 4K 10-bit HDR)** regardless of clip length:
-
-1. **Single-Pass Fused Metal Compute Kernel**: Reads Y & CbCr planes (8-bit or 10-bit) directly via `CVMetalTextureCache`, executes IDT $\rightarrow$ DWG/DI Grade $\rightarrow$ Tetrahedral 3D LUT $\rightarrow$ Tone/Gamut Map $\rightarrow$ ODT entirely in GPU registers, and writes directly to the output `CVPixelBufferPool` texture. **Zero intermediate 4K textures are ever allocated.**
-2. **Tiny Half-Float Analysis Proxies**: Analysis downscales each sampled frame on GPU to `256×144 rgba16Float` (~294 KB) and immediately releases the 4K source buffer inside `autoreleasepool`.
-3. **Bounded In-Flight Backpressure**: `DispatchSemaphore` caps in-flight GPU command buffers (1–2 on low-memory iOS, 3 on macOS) and respects `AVAssetWriterInput.isReadyForMoreMediaData`.
-4. **Adaptive `DeviceCapabilityProfile`**: Queries `physicalMemory`, `MTLDevice.recommendedMaxWorkingSetSize`, and `thermalState` to select LUT resolution (`17³` vs `33³`), proxy size, and pool depth automatically.
+- A 3840×2160 rgba16Float frame is approximately 66.3 MB. A tightly packed 4K x420 surface is approximately 24.9 MB before alignment; two concurrent input/output pairs already approach 100 MB. Decoder references, encoder queues, Vision, caches, and runtime overhead add to this.
+- Treat the former 80–120 MB ceiling as an unverified aspiration, not a universal guarantee. Phase 1 establishes measured total and incremental process-footprint budgets per device/codec path, including a documented baseline and headroom.
+- Bound decoder consumption, GPU submissions, output pools, encoder handoff, proxy reservoirs, LUT caches, and progress-event buffering. Writer readiness alone does not cap all retained surfaces. Prefer asynchronous capacity control compatible with Swift concurrency.
+- Retain source buffers, CVMetalTexture wrappers, and other required resources until GPU completion; retain outputs until downstream ownership ends. An autoreleasepool only limits temporary-object lifetimes and is not GPU synchronization.
+- Start with one in-flight frame on constrained devices and raise concurrency only within the measured budget. Handle cancellation and failures by releasing every capacity token and owned resource.
+- Query available memory/GPU/thermal capabilities with availability checks. Reduce proxy/LUT sizes and concurrency as needed; report unsupported configurations when correctness cannot be preserved within the selected budget.
+- Keep live image memory bounded with duration. Timeline metadata may grow with shot count; explicitly account for it and provide disk-backed storage for large projects. Long-clip verification distinguishes intended metadata growth from retained-frame leaks.
 
 ---
 
-## Proposed Swift Package Structure
+## Swift Package Structure and Dependencies
 
 ```text
 color-correction/
 ├── PLAN.md
 ├── Package.swift
 ├── Sources/
-│   ├── AutoColorCore/          # Models, DWG/DI/HDR Color Math, .cube LUT I/O, Device Budget
-│   ├── AutoColorAnalysis/      # Proxy Extractor, Scene Cut Detector, GPU/vImage Stats, Vision Priors
-│   ├── AutoColorStrategies/    # Linear, Iterative GPU, Optimal Transport LUT, LLM, Hybrid
-│   ├── AutoColorRender/        # Fused Metal Shaders, Zero-Copy Processor, Exporter, AVVideoCompositing
-│   └── AutoColorKit/           # Public Ergonomic Facade API
+│   ├── AutoColorCore/
+│   ├── AutoColorRender/
+│   ├── AutoColorAnalysis/
+│   ├── AutoColorStrategies/
+│   └── AutoColorKit/
 └── Tests/
     ├── AutoColorCoreTests/
+    ├── AutoColorRenderTests/
     ├── AutoColorAnalysisTests/
-    ├── AutoColorStrategiesTests/
-    └── AutoColorRenderTests/
+    └── AutoColorStrategiesTests/
 ```
 
-### Module Breakdown
+Dependency direction (left imports right):
 
-#### 1. `AutoColorCore`
-- `Models/ColorGrade.swift`: Non-destructive DaVinci-inspired `Sendable, Codable` grade parameters (Exposure, Contrast, Pivot, Temp, Tint, Saturation, Vibrance, Shadows, Highlights, Lift/Gamma/Gain, 3×3 Matrix, optional `LUT3D` + intensity, tone-mapping knee).
-- `Models/GradeTimeline.swift`: `SceneSegment`, `GradeKeyframe`, smooth intra-scene interpolation with hard cuts at scene boundaries, `Codable` NLE serialization.
-- `Models/ColorSpaceProfile.swift`: `.rec709`, `.displayP3`, `.rec2020HLG`, `.rec2020PQ`, `.appleLog`, `.sonySLog3`, `.arriLogC3`, `.canonLog3`, `.davinciWideGamutIntermediate`, `.acesCG`, plus automatic `CMFormatDescription` detection and `AVVideoColorPropertiesKey` generation.
-- `Models/CorrectionTarget.swift`: `.logicalDefaults(AutoPreset)`, `.referenceImage(CGImage)`, `.colorProfile(ColorSpaceProfile, lookLUT: LUT3D?)`, `.creativePrompt(String, referenceImage: CGImage?)`.
-- `Math/ColorMath.swift`: Exact `simd_float3` conversions for DWG $\leftrightarrow$ XYZ $\leftrightarrow$ Rec.709/P3/Rec.2020/ACEScg, DaVinci Intermediate OETF/Inverse OETF, PQ (ST 2084), HLG, Apple Log, S-Log3, Oklab, Bradford chromatic adaptation, HDR/SDR tone & gamut mapping, and YCbCr I-line skin-tone distance.
-- `LUT/LUT3D.swift`: `.cube` parser & writer (17³ / 33³), CPU tetrahedral interpolation, GPU 3D `MTLTexture` descriptor helper.
-- `System/DeviceCapabilityProfile.swift`: Memory/GPU/thermal tiering (`lowMemoryMobile`, `standardMobile`, `desktopPro`).
+```text
+AutoColorRender     -> AutoColorCore
+AutoColorAnalysis   -> AutoColorCore, AutoColorRender
+AutoColorStrategies -> AutoColorCore, AutoColorAnalysis, AutoColorRender
+AutoColorKit        -> all lower-level modules
+```
 
-#### 2. `AutoColorAnalysis`
-- `ProxyFrameExtractor.swift`: Strided `AVAssetReader` + GPU Metal downscale to `256×144 rgba16Float` with `autoreleasepool` per frame.
-- `SceneCutDetector.swift`: Normalized histogram chi-squared delta + adaptive thresholding + optional Vision feature-print verification.
-- `FrameStatisticsAnalyzer.swift`: Luminance/RGB histograms, DI-log percentiles, Oklab moments, Shades-of-Gray illuminant, clipping metrics, 4-tier darkness classifier, HDR headroom metrics.
-- `SemanticPriorAnalyzer.swift`: Apple Vision face/skin detection (`VNDetectFaceRectanglesRequest`) + scene lighting classification (`VNClassifyImageRequest`).
-
-#### 3. `AutoColorStrategies`
-- `ColorCorrectionStrategy.swift`: Async `Sendable` strategy protocol + `AnalyzedScene` / `StrategyConfiguration` types.
-- `LinearFitStrategy.swift`: Analytical closed-form solver + Monge-Kantorovich Linear (MKL) Oklab reference transfer.
-- `IterativeOptimizerStrategy.swift`: Linear warm-start + GPU-accelerated perceptual loss optimization (Nelder-Mead / Coordinate Descent / SPSA) with skin-tone, clipping, Sliced Wasserstein, and temporal continuity terms.
-- `OptimalTransportLUTStrategy.swift`: Sliced Optimal Transport (Iterative Distribution Transfer) in Oklab $\rightarrow$ 33³/17³ 3D LUT + primary slider decomposition.
-- `LLMGuidedStrategy.swift`: Provider-agnostic `ColorAdvisorProvider` protocol + contact-sheet JPEG builder + structured JSON schema parser + safety clamping guardrails + optional 1-pass critique loop + reference OpenAI/Gemini-compatible REST client.
-- `HybridAutoStrategy.swift`: Flagship default combining Scene Detection, Vision Semantic Priors, Linear warm-start, GPU Iterative refinement, Optimal Transport residual LUT (when reference provided), and Savitzky-Golay / EMA temporal smoothing.
-
-#### 4. `AutoColorRender`
-- `Shaders/ColorPipeline.metal`:
-  - `gradeVideoFrame` (fused single-pass 8-bit/10-bit YCbCr & BGRA kernel: IDT $\rightarrow$ Linear DWG / DI Grade $\rightarrow$ Tetrahedral 3D LUT $\rightarrow$ Tone/Gamut Map $\rightarrow$ ODT).
-  - `downscaleToProxy` (4K YCbCr/BGRA $\rightarrow$ `256×144 rgba16Float`).
-  - `evaluateGradeLoss` (parallel GPU perceptual loss for `IterativeOptimizerStrategy`).
-- `MetalGradeProcessor.swift`: `MTLDevice`, pipeline caches, `CVMetalTextureCache`, LUT texture caching, zero-copy `CVPixelBuffer` processing.
-- `VideoGradeExporter.swift`: Streaming `AVAssetReader` $\rightarrow$ `MetalGradeProcessor` $\rightarrow$ `AVAssetWriter` with audio passthrough, 10-bit HDR metadata preservation, bounded backpressure, and `AsyncStream<ExportProgress>`.
-- `MetalVideoCompositor.swift`: `AVVideoCompositing` implementation with `supportsHDRSourceFrames = true` and `supportsWideColorSourceFrames = true` for real-time scrubbed 4K SDR/HDR playback in `AVPlayer`.
-
-#### 5. `AutoColorKit`
-- `AutoColorEngine.swift`: High-level ergonomic API (`analyze(...)`, `makeVideoComposition(...)`, `export(...)`, `exportLUT(...)`) plus full access to lower-level modules.
+- **Core:** Sendable/Codable grade and timeline models; complete input/output profiles; pipeline configuration; parameter bounds; LUT descriptors/I/O; CPU reference math; device-budget configuration. Separate correction intent/reference from delivery configuration. Define a versioned serialization format and LUT asset references rather than duplicating LUT data per keyframe.
+- **Render:** Shared Metal transforms, proxy downsampling, generic loss primitives, texture/pipeline caches, processor, streaming exporter, and compositor. Loss inputs/descriptors live in Core so Render never imports Analysis or Strategies. Package shader resources and verify SwiftPM loading early.
+- **Analysis:** Proxy extraction, cut detection, statistics, semantic/mask analysis, and `AnalyzedScene`/proxy-store contracts. Analysis never imports Strategies.
+- **Strategies:** Async strategy protocol/configuration, analytical fitting, optimizer, transport LUT synthesis, optional advisor, and hybrid orchestration. Scene detection has one owner in Analysis; standalone strategies consume analyzed scenes.
+- **Facade:** `analyze`, `makeVideoComposition`, `export`, and `exportLUT`, with explicit configuration, cancellation, diagnostics, and access to lower-level APIs. Provide a minimal analyze/export facade in Phase 2 so integration is exercised before the final phase.
 
 ---
 
-## Phased Implementation Roadmap
+## Phased Implementation Roadmap and Gates
 
-1. **Phase 1 — Foundation, DWG/HDR Math & Zero-Copy Metal Pipeline**: `Package.swift`, `AutoColorCore` (models, DWG/DI/HDR/Log color math, `.cube` LUTs, `DeviceCapabilityProfile`), `AutoColorRender` (`ColorPipeline.metal`, `MetalGradeProcessor`, `VideoGradeExporter`).
-2. **Phase 2 — Streaming Analysis & Linear / Optimal Transport Strategies**: `AutoColorAnalysis` (`ProxyFrameExtractor`, `SceneCutDetector`, `FrameStatisticsAnalyzer`) + `LinearFitStrategy` + `OptimalTransportLUTStrategy`.
-3. **Phase 3 — Iterative GPU Optimizer, Vision Priors & Hybrid Strategy**: `SemanticPriorAnalyzer`, GPU loss kernel, `IterativeOptimizerStrategy`, `HybridAutoStrategy`, temporal smoothing.
-4. **Phase 4 — LLM Director & Real-Time NLE Compositor**: `LLMGuidedStrategy` + `ColorAdvisorProvider` + REST adapter + `MetalVideoCompositor` (`AVVideoCompositing`) + `AutoColorEngine` facade.
-5. **Phase 5 — Hardening, 4K SDR/HDR Memory Profiling & Full Verification**: End-to-end 480p/1080p/4K SDR & 10-bit HDR tests, `phys_footprint` memory ceiling assertions, `.cube` round-trip validation, and walkthrough report.
+1. **Phase 1 — Contracts, Independent Math Verification, and Streaming Prototype.** Establish the dependency graph, parameter semantics, supported input-profile table, output normalization, LUT contract, and CPU reference math. Implement shared Metal transforms and a minimal SDR/HDR streaming exporter. Gate: independent reference vectors and CPU/GPU agreement pass; decoded output luminance/range/tags are correct; at least one supported 4K SDR and HDR path has a measured resource budget and documented buffer lifetimes. Unavailable device checks remain explicitly open.
+2. **Phase 2 — Analysis, Analytical Correction, and Reference LUTs.** Implement continuous cut detection, bounded proxy storage/statistics, the analytical solver, transport LUT synthesis, and minimal facade. Gate: detectable hard cuts meet localization/recall criteria, reference-transfer residuals are measured, LUT domain behavior is correct, and analysis memory is bounded on long assets.
+3. **Phase 3 — Vision, Iterative Refinement, and Hybrid Stability.** Implement conservative skin masks, semantic priors, bounded optimization, within-shot smoothing, and optional related-shot matching. Gate: refinement meets the quality fixture thresholds, preserves intentional casts/darkness, limits noise amplification, and avoids cross-cut grade bleeding. Core/Render math tests continue to pass.
+4. **Phase 4 — Advisor and NLE Playback Integration.** Implement provider adapters, guidance-before-refinement, optional critique/revalidation, and HDR compositor integration. Gate: malformed/late/unavailable advisor results fall back correctly; minimum-OS builds exclude unsupported optional APIs; playback and export agree for identical configurations, including scrubbing and cancellation.
+5. **Phase 5 — Broad Device/Codec Hardening.** Run long-duration SDR/HLG/PQ/log workflows at 480p/1080p/4K, real-footage quality assessment, timeline/LUT interoperability checks, and hardware memory/performance profiling. Publish measured limits and outstanding limitations. Do not defer basic color correctness or resource-lifetime validation to this phase.
 
 ---
 
 ## Verification Plan
 
-### Automated Tests (`swift test`)
-1. **`AutoColorCoreTests`**:
-   - Round-trip accuracy for `DWG <-> XYZ <-> Rec.709 / Display P3 / Rec.2020 / ACEScg`, `DaVinci Intermediate`, `PQ (ST 2084)`, `HLG`, `Apple Log`, and `Oklab` ($\Delta E < 10^{-4}$).
-   - HDR $\rightarrow$ SDR tone-mapping monotonicity (no inversions, smooth shoulder roll-off) and gamut compression bounds check.
-   - `.cube` 3D LUT parsing, serialization, and tetrahedral interpolation accuracy.
-   - `GradeTimeline` intra-scene interpolation vs. hard cut boundary behavior.
-2. **`AutoColorAnalysisTests`**:
-   - Synthetic multi-scene videos generated via `AVAssetWriter` $\rightarrow$ verify `SceneCutDetector` finds cuts within $\pm 1$ frame.
-   - Synthetic shifted clips (underexposed, warm/cool cast, HDR speculars) $\rightarrow$ verify histogram percentiles, darkness tiers, and illuminant estimates.
-3. **`AutoColorStrategiesTests`**:
-   - **Color Recovery**: Apply known exposure + white-balance corruption to a synthetic Macbeth ColorChecker / SMPTE frame, run `LinearFitStrategy`, `IterativeOptimizerStrategy`, and `HybridAutoStrategy`, and verify Oklab $\Delta E$ drops substantially without clipping.
-   - **Reference Match**: Match a cool clip to a warm target reference via `OptimalTransportLUTStrategy` and `HybridAutoStrategy`, verifying Wasserstein distance reduction.
-   - **Mock LLM Strategy**: Verify contact-sheet generation, structured JSON parsing, safety clamping guardrails, and fallback behavior.
-4. **`AutoColorRenderTests` & 4K Memory Ceiling Tests**:
-   - Render synthetic **4K (3840×2160) 60-frame SDR & 10-bit HLG HDR** videos through `VideoGradeExporter` while sampling `task_vm_info.phys_footprint`; assert peak memory growth stays under budget (< 120 MB) and output resolution, duration, color attachments, and passthrough audio integrity match.
-   - Verify neutral identity grade achieves PSNR > 45 dB.
+### Automated Correctness and Integration
 
-### Manual Verification (Post-Build)
-- Grade real-world 480p–4K SDR, Apple Log, and 10-bit iPhone HDR clips across strategies and inspect scopes/frames.
-- Load exported `.cube` LUTs directly into DaVinci Resolve to confirm exact color match.
-- Profile 4K export in Xcode Instruments (Allocations + Metal System Trace) on iPhone and Mac to confirm flat heap usage and zero intermediate 4K texture allocations.
+- **Independent color references:** Store provenance and expected values from published specifications/reference implementations for matrices, transfer functions, camera variants, reference-white normalization, and HLG viewing assumptions. Round trips supplement these tests; they cannot establish correctness alone. Include negative values, breakpoints, HDR peaks, legal-range endpoints, and out-of-gamut colors.
+- **Tolerances:** Define per-test absolute/relative numeric tolerances, perceptual metric/scaling, and separate float32, half-float, and encoded-output tolerances before implementation. Avoid one universal Delta-E threshold for unrelated transforms.
+- **CPU/GPU parity:** Compare rendering and loss evaluation against independently checked CPU vectors. Verify shader resources load in supported package consumers.
+- **Output transforms:** Test monotonic luminance, neutral-axis behavior, hue/gamut behavior, configured white/peak luminance, and finite outputs. Decode exports and inspect actual pixels as well as metadata.
+- **LUTs:** Test domain bounds, interpolation, declared-space conversion, shapers where supported, serialization, unsupported-form errors, snapshot export semantics, and prevention of duplicate output transforms.
+- **Cuts/timelines:** Test hard cuts at all offsets relative to sampling, short shots, flashes, fades/dissolves, variable frame rates, and smooth exposure changes. Assert ±1-frame localization on designated accuracy-mode hard-cut fixtures, and separately track recall/false positives. Test hard resets and no parameter blending across cuts.
+- **Correction quality:** Use known exposure/WB corruption with known targets and fixed quantitative improvement thresholds. Add intentional night scenes, sunsets, stage lighting, varied skin tones, noisy shadows, HDR speculars, and camera motion. Specify acceptable clipping, noise amplification, cast/exposure change, and flicker thresholds per fixture before tuning strategies. Use real-footage review to assess aesthetic intent beyond synthetic recovery.
+- **References:** Verify distribution-distance improvement alongside skin, tone, gamut, and temporal constraints; reduced Wasserstein distance alone is not success. Measure primary-projection and LUT approximation errors.
+- **Advisor:** Mock capability differences, unavailable models, timeouts, invalid JSON, extreme proposals, and critique loops. Assert deterministic fallback and final validation after all proposed changes.
+- **Export identity:** Test a defined same-space bypass configuration with neutral controls and no tone/gamut change. Use codec-specific error limits (initial PSNR target >45 dB only where appropriate). For active ODTs and cross-conversion, compare with expected transformed output instead of source identity.
+- **Media integrity:** Verify dimensions, orientation, presentation timing/duration, audio synchronization/passthrough, color tags, cancellation, and writer/reader failure cleanup.
+
+### Hardware Memory and Performance
+
+- Run macOS unit tests with `swift test`; use appropriate Xcode/device integration runs for iOS, Metal/codec capabilities, and EDR. A host-only test run does not verify iPhone behavior.
+- Retain 60-frame smoke fixtures, then compare fixed-shot and increasing-shot 1-, 10-, and 30-minute clips with bounded/disk-backed metadata. Measure analysis and export independently and together.
+- Sample total `phys_footprint`, growth from the documented baseline, retained surfaces, cache sizes, and in-flight work. Assert Phase 1 device-specific budgets and a steady-state plateau after warm-up, allowing explicitly accounted metadata growth.
+- Exercise multiple frame rates/codecs, SDR/HLG/PQ, constrained pool depths, cancellation, and thermal/memory-pressure adaptation. Report unavailable hardware paths rather than silently skipping them as passing.
+- Record performance methodology and measured percentiles; replace aspirational timings only with reproducible benchmark results.
+
+### Manual and External Verification
+
+- Inspect real SDR, Apple Log, other supported camera-log, and iPhone HDR footage with scopes and on suitable SDR/HDR displays.
+- Load exported LUTs in Resolve with exactly matched input/output spaces, domain, node placement, and rendering configuration. Compare within declared interpolation/encoding tolerances; do not assert equivalence to unrelated Resolve controls or proprietary transforms.
+- Profile iPhone and Mac export using Instruments and Metal System Trace. Confirm the measured allocation/lifetime model and identify any codec-required extra surfaces.
+
+### Reference Sources
+
+- [Blackmagic DWG/DI specification v1.1](https://documents.blackmagicdesign.com/InformationNotes/DaVinci_Resolve_17_Wide_Gamut_Intermediate.pdf): matrices, transfer functions, and absence of an intrinsic nits scale.
+- [ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408): HDR operational reference-white guidance; record the exact edition used for test fixtures.
+- [Apple face-rectangle request](https://developer.apple.com/documentation/vision/vndetectfacerectanglesrequest): face boxes, not skin segmentation.
+- [Metal command-buffer resource retention](https://developer.apple.com/documentation/metal/mtlcommandbuffer/retainedreferences): resource lifetime requirements.
