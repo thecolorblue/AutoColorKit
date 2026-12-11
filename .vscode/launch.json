@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:color-correction}",
+            "name": "Debug autocolor",
+            "target": "autocolor",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug autocolor"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:color-correction}",
+            "name": "Release autocolor",
+            "target": "autocolor",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release autocolor"
+        }
+    ]
+}
