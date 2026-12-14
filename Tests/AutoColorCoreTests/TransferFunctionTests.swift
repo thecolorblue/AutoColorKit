@@ -46,9 +46,8 @@ struct TransferFunctionTests {
     func hlg4000(signal: Double, nits: Double) {
         let g = Transfer.resolvedHLGGamma(peakNits: 4000, override: nil)
         #expect(abs(g - (1.2 + 0.42 * log10(4.0))) < 1e-12)
-        withKnownIssue("SD-1: G.10 gamma anchor 1.452906 disagrees with the G.1 formula") {
-            #expect(abs(g - 1.452906) < 1e-6)
-        }
+        // SD-1: the G.10 γ anchor (1.452906) is a typo relative to G.1/BT.2100; the corrected anchor is asserted.
+        #expect(abs(g - 1.4528652) < 1e-6)
         let d = Transfer.hlgOOTF(SIMD3(repeating: Transfer.decodeHLGInvOETF(signal)), peakNits: 4000, gamma: g)
         #expect(abs(d.x - nits) / nits < 1e-3)
     }

@@ -129,10 +129,32 @@ public struct NoiseProfile: Sendable, Codable, Hashable {
     public var hasShadowEvidence: Bool { sampleCount.x > 0 }
 }
 
-/// Per-keyframe statistics (G.2). Skin fields are present but disabled in this build (see README).
+/// Store-relative proxy handle (G.2); never an absolute file path.
+public struct ProxyReference: Sendable, Codable, Hashable {
+    public var index: Int
+    public var timestamp: MediaTimestamp
+    public var shotID: Int
+
+    public init(index: Int, timestamp: MediaTimestamp, shotID: Int) {
+        self.index = index
+        self.timestamp = timestamp
+        self.shotID = shotID
+    }
+}
+
+/// Per-keyframe statistics (G.2).
 public struct KeyframeStatistics: Sendable, Codable, Hashable {
+    /// Proxy dimensions for `skinMask` (row-major 0/1).
+    public static let skinMaskWidth = 256, skinMaskHeight = 144
+
     public var shotID: Int
     public var timestamp: MediaTimestamp
+    /// Full-resolution D.3 percentiles of DI-encoded R, G, B and Y (all pixels).
+    public var channelDI: [PercentileSummary]
+    /// D.3 log2-headroom percentiles (R, G, B, Y), 256 bins on `[-16, 16]`.
+    public var headroomLog2: [PercentileSummary]
+    /// 256×144 row-major skin mask (0/1); all zero when disabled.
+    public var skinMask: [UInt8]
     public var meanDI: Double
     public var oklabMean: SIMD3<Double>
     public var oklabCovariance: [Double]
@@ -151,8 +173,14 @@ public struct KeyframeStatistics: Sendable, Codable, Hashable {
     public init(shotID: Int, timestamp: MediaTimestamp, meanDI: Double, oklabMean: SIMD3<Double>, oklabCovariance: [Double],
                 noise: NoiseProfile, rgbSamples: [RGBSample], identityClipFraction: Double, priors: SceneSemanticPriors,
                 skinMaskConfidence: Float, proxyLumaDI: PercentileSummary, fullResLumaDI: PercentileSummary,
-                proxyPixelCount: Int, eligibleMidtonePixelCount: Int, chromaVariance: Double, shadesOfGray: SIMD3<Double>) {
+                proxyPixelCount: Int, eligibleMidtonePixelCount: Int, chromaVariance: Double, shadesOfGray: SIMD3<Double>,
+                channelDI: [PercentileSummary] = Array(repeating: .empty, count: 4),
+                headroomLog2: [PercentileSummary] = Array(repeating: .empty, count: 4),
+                skinMask: [UInt8] = Array(repeating: 0, count: 256 * 144)) {
         self.shotID = shotID
+        self.channelDI = channelDI
+        self.headroomLog2 = headroomLog2
+        self.skinMask = skinMask
         self.timestamp = timestamp
         self.meanDI = meanDI
         self.oklabMean = oklabMean
@@ -214,9 +242,16 @@ public struct AnalysisDiagnostics: Sendable, Codable, Hashable {
     public var mode: AnalysisMode
     public var sourceSHA256: String
     public var evaluationsByShot: [Int: Int]
+    /// Vision request revision used for skin/scene analysis, `nil` when Vision did not run.
+    public var visionRevision: Int?
+    /// Validated advisor responses, in request order.
+    public var advisorResponses: [AdvisorResponse]
 
     public init(events: [Diagnostic], effectiveConfiguration: ColorPipelineConfiguration, mode: AnalysisMode,
-                sourceSHA256: String, evaluationsByShot: [Int: Int]) {
+                sourceSHA256: String, evaluationsByShot: [Int: Int], visionRevision: Int? = nil,
+                advisorResponses: [AdvisorResponse] = []) {
+        self.visionRevision = visionRevision
+        self.advisorResponses = advisorResponses
         self.events = events
         self.effectiveConfiguration = effectiveConfiguration
         self.mode = mode

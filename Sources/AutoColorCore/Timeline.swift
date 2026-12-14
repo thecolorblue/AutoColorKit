@@ -59,24 +59,6 @@ public struct FrameRenderState: Sendable, Codable, Hashable {
     }
 }
 
-/// Provenance persisted with a timeline (H.2, reduced; see README deviations).
-public struct TimelineProvenance: Sendable, Codable, Hashable {
-    public var schemaVersion: Int
-    public var sourceSHA256: String
-    public var durationSeconds: Double
-    public var inputProfile: ColorSpaceProfile
-    public var inputNormalization: InputNormalization
-
-    public init(schemaVersion: Int = 1, sourceSHA256: String, durationSeconds: Double,
-                inputProfile: ColorSpaceProfile, inputNormalization: InputNormalization) {
-        self.schemaVersion = schemaVersion
-        self.sourceSHA256 = sourceSHA256
-        self.durationSeconds = durationSeconds
-        self.inputProfile = inputProfile
-        self.inputNormalization = inputNormalization
-    }
-}
-
 /// Editable per-shot keyframed grade (B.2, G.3).
 public struct GradeTimeline: Sendable, Codable, Hashable {
     public var schemaVersion: Int
@@ -87,10 +69,16 @@ public struct GradeTimeline: Sendable, Codable, Hashable {
     public var shotResidualLUTMap: [Int: UUID]
     public var residualGradeFingerprints: [Int: String]
     public var provenance: TimelineProvenance
+    public var residualProvenance: [Int: ResidualProvenance]
+
+    /// H.2 resource caps.
+    public static let maxShots = 100_000
+    public static let maxKeyframes = 1_000_000
 
     public init(schemaVersion: Int = 1, keyframes: [GradeKeyframe], shotBoundaries: [ShotBoundary], shots: [ShotRange],
                 residualLUTs: [UUID: LUTAssetReference] = [:], shotResidualLUTMap: [Int: UUID] = [:],
-                residualGradeFingerprints: [Int: String] = [:], provenance: TimelineProvenance) {
+                residualGradeFingerprints: [Int: String] = [:], provenance: TimelineProvenance,
+                residualProvenance: [Int: ResidualProvenance] = [:]) {
         self.schemaVersion = schemaVersion
         self.keyframes = keyframes
         self.shotBoundaries = shotBoundaries
@@ -99,15 +87,17 @@ public struct GradeTimeline: Sendable, Codable, Hashable {
         self.shotResidualLUTMap = shotResidualLUTMap
         self.residualGradeFingerprints = residualGradeFingerprints
         self.provenance = provenance
+        self.residualProvenance = residualProvenance
     }
 
     public var durationSeconds: Double { provenance.durationSeconds }
 
-    private enum CodingKeys: String, CodingKey {
-        case schemaVersion, keyframes, shotBoundaries, shots, residualLUTs, shotResidualLUTMap, residualGradeFingerprints, provenance
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schemaVersion, keyframes, shotBoundaries, shots, residualLUTs, shotResidualLUTMap, residualGradeFingerprints, provenance, residualProvenance
     }
 
     public init(from decoder: Decoder) throws {
+        try StrictKeys.check(decoder, allowed: CodingKeys.self)
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let version = try c.decode(Int.self, forKey: .schemaVersion)
         guard version == 1 else { throw AutoColorError.invalidConfiguration("unsupported timeline schemaVersion \(version)") }
@@ -131,6 +121,11 @@ public struct GradeTimeline: Sendable, Codable, Hashable {
             return (s, v)
         })
         provenance = try c.decode(TimelineProvenance.self, forKey: .provenance)
+        let rp = try c.decode([String: ResidualProvenance].self, forKey: .residualProvenance)
+        residualProvenance = Dictionary(uniqueKeysWithValues: try rp.map { k, v in
+            guard let s = Int(k) else { throw AutoColorError.invalidConfiguration("bad residual provenance key") }
+            return (s, v)
+        })
         try validate()
     }
 
@@ -144,13 +139,45 @@ public struct GradeTimeline: Sendable, Codable, Hashable {
         try c.encode(Dictionary(uniqueKeysWithValues: shotResidualLUTMap.map { (String($0.key), $0.value.uuidString.lowercased()) }), forKey: .shotResidualLUTMap)
         try c.encode(Dictionary(uniqueKeysWithValues: residualGradeFingerprints.map { (String($0.key), $0.value) }), forKey: .residualGradeFingerprints)
         try c.encode(provenance, forKey: .provenance)
+        try c.encode(Dictionary(uniqueKeysWithValues: residualProvenance.map { (String($0.key), $0.value) }), forKey: .residualProvenance)
     }
 
     /// Structural validation (G.2/G.3).
     public func validate() throws {
         guard schemaVersion == 1 else { throw AutoColorError.invalidConfiguration("unsupported schemaVersion") }
+        guard shots.count <= Self.maxShots, keyframes.count <= Self.maxKeyframes else {
+            throw AutoColorError.memoryBudgetExceeded("timeline exceeds \(Self.maxShots) shots or \(Self.maxKeyframes) keyframes")
+        }
         guard !shots.isEmpty, durationSeconds > 0, durationSeconds.isFinite else {
             throw AutoColorError.invalidConfiguration("timeline must have shots and positive duration")
+        }
+        try provenance.validate()
+        // Complete [0, duration) coverage by contiguous shots.
+        guard shots[0].startSeconds == 0, abs(shots[shots.count - 1].endSeconds - durationSeconds) <= 1e-9 else {
+            throw AutoColorError.invalidConfiguration("shots must cover [0, duration)")
+        }
+        for (a, b) in zip(shots, shots.dropFirst()) where abs(a.endSeconds - b.startSeconds) > 1e-9 {
+            // A gap is allowed only when exactly covered by a baked dissolve between the two shots.
+            let bridged = shotBoundaries.contains {
+                $0.kind == .dissolve && $0.outgoingShotID == a.id && $0.incomingShotID == b.id
+                    && abs($0.startSeconds - a.endSeconds) <= 1e-9 && abs($0.endSeconds - b.startSeconds) <= 1e-9
+            }
+            if bridged { continue }
+            throw AutoColorError.invalidConfiguration("shots \(a.id) and \(b.id) leave a gap or overlap")
+        }
+        // Residual map, fingerprints and provenance are 1:1 (H.2).
+        let mapShots = Set(shotResidualLUTMap.keys)
+        guard mapShots == Set(residualGradeFingerprints.keys), mapShots == Set(residualProvenance.keys) else {
+            throw AutoColorError.invalidConfiguration("residual map, fingerprints and provenance must cover the same shots")
+        }
+        for (_, rp) in residualProvenance {
+            try rp.validate()
+            guard rp.referenceSHA256 == provenance.referenceSHA256 else {
+                throw AutoColorError.invalidConfiguration("residual reference hash differs from timeline provenance")
+            }
+        }
+        for e in provenance.evidence where e.shotID < 0 || e.shotID >= shots.count {
+            throw AutoColorError.invalidConfiguration("evidence references unknown shot")
         }
         for (i, s) in shots.enumerated() {
             guard s.id == i, s.startSeconds < s.endSeconds else { throw AutoColorError.invalidConfiguration("invalid shot \(i)") }

@@ -1,166 +1,272 @@
 # AutoColorKit
 
-A Swift 6 package (macOS 14+ / iOS 17+) for automatic video color correction, built from `PLAN.md`. It includes a
-small CLI, `autocolor`, that applies the automatic correction plus a creative "cinematic" look to real footage.
+**Automatic, cinema-grade color correction for video, as a Swift package for iOS and macOS.**
 
-## Quick start
+AutoColorKit takes a phone clip, a camera log file, or an HDR recording and gives back a balanced, consistent,
+delivery-ready grade. It finds the shots, measures each one, solves a conservative per-shot correction, and renders
+it on the GPU. It also adds an optional creative look on top. Every grade it produces stays editable: it is a
+keyframed timeline you can save, reload, tweak, and export as a LUT.
 
 ```bash
 swift build -c release
-.build/release/autocolor grade PXL_20261116_180616343.mp4 PXL_20261114_144005084.mp4 -d graded
-.build/release/autocolor grade IMG_0909.MOV --look warm-film --look-strength 0.8 -o graded/swing.mov
-.build/release/autocolor grade clip.mp4 --hdr            # deliver Rec.2020 HLG instead of SDR Rec.709
-.build/release/autocolor looks                           # list looks
+.build/release/autocolor grade my_clip.mov --look warm-film --look-strength 0.8
 ```
 
-Options: `--look teal-orange|warm-film|cool-noir|none`, `--look-strength 0..1`, `--hdr`,
-`--codec hevc10|hevc8|prores422|prores422hq`, `--strategy analytical|refined`, `--save-timeline`
-(writes the editable grade as canonical JSON), and `--export-lut` (writes a DWG/DI `.cube` + manifest of the mid-clip grade).
+- **Swift 6, strict concurrency.** It uses only Apple frameworks (AVFoundation, Metal, CoreVideo, Vision,
+  Accelerate) and has no third-party dependencies.
+- **macOS 14+ and iOS 17+** from one codebase, with one shader and one render path.
+- **209 tests in 50 suites**, with at least 80% line coverage on every library module. The color math is checked
+  against independent golden data.
 
-## Example outputs
+---
 
-Graded files are in `graded/` (git-ignored because of their size):
+## Who it's for
 
-| Source | Output | Notes |
-|---|---|---|
-| `IMG_0909.MOV` (iPhone, 10 s, HLG, 60 fps) | `graded/IMG_0909_graded.mov` | 1 shot, 5 keyframes |
-| `PXL_20261114_144005084.mp4` (Pixel, 36 s, HLG, portrait) | `graded/PXL_20261114_144005084_graded.mov` | 13 detected shots |
-| `PXL_20261116_180616343.mp4` (Pixel, 71 s, HLG) | `graded/PXL_20261116_180616343_graded.mov` | 2 shots, 15 keyframes |
-| `PXL_20261114_142841566.mp4` (Pixel, 172 s, HLG) | `graded/PXL_20261114_142841566_graded.mov` | 117 shots / 136 keyframes, analysis ≈140 s, export 5147 frames in ≈21 s; also `.cube` + manifest |
+| You are… | AutoColorKit gives you… |
+|---|---|
+| **An iOS or macOS app developer** building a video editor, camera app, or social or creator tool | One-call "make it look good" correction, plus live preview through `AVVideoComposition`. The preview uses the same GPU path as export, so what users see is what they get. |
+| **A post-production or pipeline engineer** | Unattended batch grading, deterministic results, canonical JSON timelines you can diff and version, and LUT interchange with DaVinci Resolve, Nuke, OCIO, and ACES tools. |
+| **A creator or colorist who prefers the command line** | The `autocolor` CLI: grade a folder of clips, pick a look, deliver SDR or HDR, and take the grade into your NLE as a `.cube`. |
+| **A researcher working on automatic grading** | A pluggable strategy stack (analytical, iterative, hybrid, reference matching, optional AI advisor) on top of a CPU reference implementation you can trust. |
 
-HDR delivery was checked with `--hdr` on `IMG_0909.MOV`: output is HEVC Main10 tagged BT.2020 / ARIB STD-B67 (HLG).
-Timing on an M1 Max, release build: export runs at about 240 fps for 1080p. Analysis is dominated by the CPU
-full-resolution keyframe statistics.
+---
 
-A code review after implementation found two bugs, both fixed and covered by tests:
+## Features
 
-- Exporter error paths left the `AVAssetWriter` in `.writing`. Every error path now cancels the readers and the writer.
-- Dissolve outgoing-shot indexing was wrong for back-to-back dissolves and for a dissolve at frame 0. Back-to-back
-  dissolves are now merged, and a dissolve at frame 0 folds into the first shot.
+### Automatic correction that respects intent
 
-All inputs are 1080p HEVC Main10 Rec.2020 HLG. Outputs are HEVC Main10 `.mov` files, tagged Rec.709 (SDR), with
-the preferred transform and AAC audio passed through. The default look, `teal-orange`, adds a filmic S-curve with a
-matte toe, teal shadows, warm highlights, blue→teal and green→olive hue shaping, and compression of
-already-saturated colors. `warm-film` uses lower contrast, milky blacks, amber shadows, golden highlights, an
-overall warm cast, and muted color. `cool-noir` is high-contrast, about 55% desaturated, with blue-steel shadows and
-a cool cast. (In the first version, `warm-film` and `cool-noir` were only weaker or stronger teal-orange and were nearly
-indistinguishable on real footage. Each preset now has its own tints, and a test checks that they differ.) The look is
-applied after the conservative automatic correction, then the plan's filmic SDR
-rolloff runs.
+- **Shot-aware analysis.** A cut, dissolve, flash, and ramp detector splits the clip into shots. It picks keyframes
+  per shot, so a grade never bleeds across a cut, and dissolves blend smoothly between the two shots' grades.
+- **Conservative by design.** Exposure, white balance, contrast, and saturation are solved inside trust regions
+  around an analytical baseline. A night scene stays night and a blue-lit concert stays blue. AutoColorKit corrects
+  mistakes; it does not erase mood.
+- **Scene understanding.** On-device Vision classification adds priors (darkness, colored light, high key) and a
+  skin mask keeps skin tones natural. Vision can be turned off.
+- **Validated before export.** Before rendering, every grade is checked against the full-resolution keyframes for
+  clipping, noise gain, and intent drift. If a grade fails, a fixed fallback order applies: drop the residual, then
+  use the smoothed baseline, then identity. A bad grade never ships quietly.
 
-## Architecture (PLAN B.1)
+### Four strategies, one pipeline
 
-```
-AutoColorCore        color math (A.1–A.6), grade model, LUT I/O + tetrahedral, timeline (G.3), config/validation,
-                     CinematicLook (creative look generator), LUT asset store
-AutoColorRender      single Metal shader (Shaders/AutoColor.metal, compiled from source with safe math),
-                     MetalColorProcessor, VideoGradeExporter (reader → GPU → writer, audio passthrough)
-AutoColorAnalysis    G.4 cut/dissolve/flash/ramp detector, keyframe selection, D.3/G.5 statistics,
-                     ProxyStore (disk spill), AnalysisRecordStore, VideoAnalyzer (two-pass)
-AutoColorStrategies  analytical baseline (E.1/G.6), coordinate descent (G.6), refinement (E.2),
-                     smoothing (E.5), validation + fallback (G.8), HybridColorStrategy, advisor protocol types
-AutoColorKit         AutoColorPipeline actor: analyze / export / exportLUT
-autocolor            CLI
-```
+| Strategy | What it does |
+|---|---|
+| `analytical` | A fast deterministic baseline: Shades-of-Gray illuminant estimation plus a Gauss–Newton white-balance fit. |
+| `refined` *(default)* | Bounded coordinate-descent refinement over a perceptual loss in Oklab, then within-shot temporal smoothing. |
+| `hybrid` | Refinement plus related-shot matching, Vision priors, and an optional **advisor**. |
+| Reference matching | Pass `referenceURL:` to match a clip to a reference. A Sliced Optimal Transport solver builds a per-shot residual 3D LUT. |
 
-## Verification
+The **advisor** is a protocol, with an HTTPS JSON transport included. An external service (for example a
+vision-language model) can suggest priors or small parameter nudges. Its advice is always optional, strictly
+validated, and clamped, and it can never move the grade outside its trust region. Credentials are never logged or
+serialized.
+
+### Creative looks
+
+- **Built-in cinematic presets:** `teal-orange`, `warm-film`, and `cool-noir`, each blendable from 0 to 1. Each
+  combines a filmic S-curve, a matte toe, highlight rolloff, split toning, and Oklab hue shaping.
+- **The solver never fights the look.** Correction losses are measured without the creative look, and the look is
+  applied after the solved primaries.
+- **A full Look layer.** A look is a stateless, ordered chain of operations: CDL, matrices, curves, 1D/3D LUTs,
+  tone mapping, gamut mapping, blends, and more. You can invert looks, scale their intensity, compare them, and
+  compile them for the GPU in well under a millisecond.
+
+### Industry-standard interchange
+
+| Read and write | Read only |
+|---|---|
+| `.look.json`, `.cube`, `.cdl` / `.cc` / `.ccc`, `.clf`, `.ctf`, `.spi1d`, `.spi3d`, `.3dl`, `.csp`, `.acv`, HaldCLUT PNG/TIFF | HDR10+ JSON (per-scene) |
+
+Each export reports how faithful it is: *native*, *baked* (with the measured max error), or *fitted*. You always
+know what you lost in translation.
+
+### Broad camera and delivery support
+
+- **Inputs:** Rec.709, Display P3, Rec.2020 HLG and PQ, Apple Log, Dolby Vision 8.4 (HLG base layer), ACEScg /
+  ACEScct / ACEScc, Sony S-Log3, ARRI LogC3, Canon Log 3, and DaVinci Wide Gamut / Intermediate. Inputs are detected
+  automatically from container metadata.
+- **Outputs:** HEVC Main10, HEVC 8-bit, and ProRes 422 / 422 HQ / 4444, delivered as Rec.709 SDR, Display P3 SDR,
+  or Rec.2020 HLG / PQ HDR. HDR deliveries get a two-pass MaxCLL / MaxFALL measurement.
+- **HDR-to-SDR that looks right.** Phone HDR footage keeps much of the picture above reference white, so a plain
+  tone curve blows it out. AutoColorKit adds a whole-range compression fitted to Apple's own HLG-to-SDR rendering.
+- **Audio passthrough**, with orientation, clean aperture, and pixel aspect ratio preserved.
+
+### An editable, portable grade
+
+- `analyze` returns a **`GradeTimeline`**: per-shot keyframed primaries plus optional residual LUTs. Edit it, save
+  it as canonical JSON, and reload it later.
+- Every timeline records the **source file's SHA-256**, the frozen input interpretation, and LUT fingerprints. An
+  export against the wrong or a modified source fails with a clear error instead of rendering something different.
+- `exportLUT` bakes the grade at any moment into a `.cube` plus manifest, ready for Resolve or any LUT-aware tool.
+
+---
+
+## Design decisions
+
+### Memory efficiency: long clips on a phone
+
+Video is large and phones have little memory, so AutoColorKit bounds its memory by design rather than by luck.
+
+- **Two-pass analysis.** Pass 1 streams every frame through the cut detector and keeps only a tiny feature per
+  frame. Pass 2 re-decodes only the selected keyframes at full resolution. The full clip is never held in memory.
+- **Small proxies.** Statistics and solving run on 256×144 half-float proxies, produced by an exact area-weighted
+  box filter. Each proxy is about 290 KB, not tens of MB.
+- **Disk spill.** The proxy store keeps a bounded number of proxies in RAM and spills the rest to a temporary file
+  with an index. Keyframe statistics are written to a disk-backed JSON Lines store, with at most two 64-record pages
+  in memory at once.
+- **Device budgets.** A `DeviceBudget` is chosen from the device's physical memory and sets the in-flight GPU
+  frames, output pool depth, proxies in RAM, default LUT size, and Vision sample size:
+
+  | Tier | RAM | In-flight frames | Proxies in RAM | LUT |
+  |---|---|---|---|---|
+  | constrained | < 8 GB | 1 | 64 | 17³ |
+  | standard | < 24 GB | 2 | 256 | 33³ |
+  | high | ≥ 24 GB | 3 | 512 | 33³ |
+
+- **Backpressure, not buffering.** A capacity controller issues exactly-once permits for GPU frames and encoder
+  buffers. A permit is released only when the GPU finishes, so the decoder can never outrun the encoder.
+- **Streaming everywhere.** Source hashing reads 1 MiB chunks, and export streams from reader to Metal to writer.
+  Texture caches are instance-scoped and bounded.
+
+Measured on a 1080p HLG clip of 602 frames, the peak footprint was **185 MB** for analysis plus export. On a
+1440-frame export, memory grew by only **5.9 MB** after warm-up.
+
+### One codebase for iOS and macOS
+
+- **One Metal shader, one render path.** Export, live `AVPlayer` preview (`MetalVideoCompositor`), and analysis
+  share the same `MetalColorProcessor` and parameter block. Preview and export cannot drift apart.
+- **The shader is compiled from source with safe math.** It ships as a package resource, so it works the same in
+  SwiftPM, Xcode apps, and command-line tools. Apps that precompile a `.metallib` can pass it in directly.
+- **Apple frameworks only.** No platform-specific dependencies and nothing to vendor.
+- **Verified on both platforms.** CI builds at the minimum deployment targets (iOS 17.0 and macOS 14.0), and the full
+  test suite also passes on the iOS Simulator.
+
+### Correctness you can check
+
+- **A CPU reference for everything.** Every color operation has a double-precision CPU implementation. The GPU must
+  match it within 2×10⁻³ for Rec.709, HLG, and PQ inputs. Streaming exports measure 44–46 dB PSNR against the CPU
+  reference.
+- **Independent goldens.** Transfer functions, matrices, white balance, and Oklab are checked against values
+  generated with `colour-science`. The solver is checked against a NumPy oracle. CI regenerates both and fails if
+  they drift.
+- **Deterministic output.** Reduction orders are fixed, the PRNG is seeded (SplitMix64), the JSON encoding is
+  canonical, and LUT IDs are content-derived. The same input gives the same timeline, and the solver's results are designed to reproduce across hosts.
+- **Stateless and concurrency-safe.** The pipeline is an `actor`. Looks are pure values. The Look layer has no global
+  or static caches, and a lint in CI enforces this.
+
+### Professional color science
+
+- Grading happens in **DaVinci Wide Gamut / Intermediate**, a scene-referred working space with room for log and HDR
+  sources. Perceptual measurements use **Oklab**. White balance uses **Bradford** adaptation along the Planckian
+  locus.
+- LUTs use **exact tetrahedral interpolation**, and output tone mapping desaturates highlights and out-of-gamut
+  values smoothly instead of clipping them.
+
+---
+
+## Quick start
+
+### Command line
 
 ```bash
-swift build                                   # exit 0
-swift test --enable-code-coverage             # 75 tests in 18 suites pass (4 documented known issues)
-python3 Tools/check_coverage.py "$(swift test --show-codecov-path)"
+swift build -c release
+
+.build/release/autocolor grade clip1.mp4 clip2.mp4 -d graded           # batch grade into ./graded
+.build/release/autocolor grade swing.mov --look warm-film --look-strength 0.8 -o graded/swing.mov
+.build/release/autocolor grade clip.mp4 --hdr                           # deliver Rec.2020 HLG instead of SDR Rec.709
+.build/release/autocolor grade clip.mp4 --look-file show_lut.cube       # use your own look
+.build/release/autocolor convert look.cdl look.clf                      # convert between look formats
+.build/release/autocolor looks                                          # list presets and supported formats
 ```
 
-> If `autocolor` crashes with a segfault right after you change a public struct in a library module, SwiftPM's
-> incremental build has left the CLI compiled against the old layout. Fix it with
+| Option | Values |
+|---|---|
+| `--look` | `teal-orange` (default), `warm-film`, `cool-noir`, `none` |
+| `--look-strength` | `0` … `1` |
+| `--look-file` / `--look-space` | any supported look file, plus its color space when the file does not carry one |
+| `--hdr` | deliver Rec.2020 HLG |
+| `--codec` | `hevc10` (default), `hevc8`, `prores422`, `prores422hq` |
+| `--strategy` | `analytical`, `refined` (default) |
+| `--save-timeline` | write the editable grade as canonical JSON |
+| `--export-lut` | write a DWG/DI `.cube` plus a manifest of the mid-clip grade |
+
+### Swift
+
+```swift
+// Package.swift
+.package(url: "https://github.com/thecolorblue/AutoColorKit.git", branch: "main")
+```
+
+```swift
+import AutoColorKit
+import AutoColorCore
+
+let pipeline = AutoColorPipeline(lutAssetRoot: assetsDirectory)
+let config = ColorPipelineConfiguration(
+    output: .recommended(input: .rec2020HLG, output: .rec709SDR)   // HDR phone clip → SDR delivery
+)
+
+// 1. Analyze: detect shots, measure keyframes, solve a validated per-shot grade.
+let (scene, timeline, _) = try await pipeline.analyze(assetURL: inputURL, config: config) { progress in
+    print("analyzing \(Int(progress * 100))%")
+}
+
+// 2. Export: stream through the GPU into a .mov with audio passthrough.
+try await pipeline.export(assetURL: inputURL, outputURL: outputURL, timeline: timeline, config: config)
+
+// Or preview live in AVPlayer with the exact same render path.
+let composition = try await pipeline.makeVideoComposition(asset: AVURLAsset(url: inputURL),
+                                                          timeline: timeline, config: config)
+
+try await scene.proxyStore.close()
+try await scene.recordStore.close()
+```
+
+---
+
+## Architecture
+
+```
+AutoColorKit         AutoColorPipeline actor: analyze → editable timeline → export / preview / exportLUT
+ ├─ AutoColorStrategies  analytical baseline, coordinate-descent refinement, temporal smoothing,
+ │                       Sliced-OT reference matching, full-resolution validation + fallback, advisor
+ ├─ AutoColorAnalysis    two-pass analyzer, cut/dissolve/flash detector, keyframe statistics,
+ │                       Vision priors + skin mask, disk-spilling proxy and record stores
+ ├─ AutoColorRender      Metal shader + processor, streaming exporter, AVFoundation compositor,
+ │                       capacity controller, GPU HDR statistics, Look compiler/renderer
+ └─ AutoColorCore        color science (transfer functions, gamuts, Oklab, white balance, tone mapping),
+                         grade model, timeline, LUTs, Look layer + interchange formats, canonical JSON
+autocolor            command-line tool
+```
+
+Each module depends only on the modules below it. `AutoColorCore` is pure Swift and needs no GPU, so it can be used
+on its own for LUT and look work.
+
+---
+
+## Building and testing
+
+```bash
+swift build
+swift test --enable-code-coverage
+python3 Tools/check_coverage.py "$(swift test --show-codecov-path)"   # ≥ 80% per library module
+python3 Tools/lint_statelessness.py                                   # Look layer has no global state
+```
+
+Line coverage: Core 91.3%, Analysis 96.3%, Strategies 95.3%, Render 83.5%, Kit 84.8%.
+
+The suite covers golden color-science anchors, CPU/GPU parity, real encoder round trips (HEVC Main10, HEVC 8-bit,
+ProRes), the shot detector's edge cases, solver goldens, intent preservation for night and stage-light scenes,
+timeline save, reload, and invalidation, and fuzzing of every look format with malformed input.
+
+> **Troubleshooting:** if `autocolor` segfaults right after you change a public struct in a library module,
+> SwiftPM's incremental build has left the CLI compiled against the old layout. Run
 > `rm -rf .build/release/autocolor.build && swift build -c release`, or `swift package clean`.
 
-Line coverage on this machine: Core 97.8%, Analysis 97.9%, Strategies 96.8%, Render 89.2%, Kit 85.4%.
+## Further reading
 
-The tests cover:
+- `Docs/verification-status.md`: the full support matrix, measured timings, and verification commands
+- `Docs/environment.md`: the reference build and test host
 
-- **Golden anchors** (G.10): DI, PQ, HLG at 1000/4000 nits, S-Log3, LogC3, Apple Log, Canon Log 3; WB endpoints;
-  matrix inverse pairs; Oklab; YCbCr quantization vectors; SplitMix64 reference output.
-- **CPU vs. GPU parity** (F.1): the full pipeline including the look LUT for Rec.709, HLG, and PQ inputs stays
-  within 2e-3. 10-bit 4:2:0 code values survive a bypass round trip within 1 code value.
-- **Exports**: synthetic HEVC Main10 / HEVC 8-bit / ProRes 422 exports keep the frame count, duration, and color
-  tags. One test runs the whole chain: analyze → canonical JSON → reload into a fresh pipeline → export → exportLUT,
-  plus invalidation (changed source hash, changed normalization, bad container).
-- **Event detector**: the H.1 literal dissolve stream; continuation edges at 1.25 and 0.08; an unconfirmed run
-  followed by a cut; image-feature cuts and flashes.
-- **Strategies**: the H.4 coordinate-descent golden (7 evaluations); missing evidence gives identity; F.2 fixture 1
-  exposure gate (±0.026 DI) and WB gate (≤ 0.5×); low-limit intent fixtures (night, blue stage light); no grade bleed
-  across cuts.
+## License
 
-`Docs/spec-defects.md` records three contradictions found in the plan. Two are tracked as `withKnownIssue`
-(**SD-1** HLG γ anchor, **SD-2** F.1 order stability at 9.6% vs. a 5% limit). They are not hidden: the suite
-prints them as known issues. `Docs/environment.md` records the host.
-
-## Decisions and deviations
-
-I was working unattended, so I made these calls myself and recorded them here. Everything not listed follows
-the appendix formulas.
-
-1. **Cinematic look.** The plan covers *conservative correction*, not a creative look. The "cinematic" result comes
-   from `CinematicLook`, which generates a 33³ DWG/DI `.postPrimaryLook` LUT through the plan's own user-look
-   contract (A.4 step 9). **The solver measures losses without the creative look**, so it doesn't fight the look's
-   contrast or split-tone. Export applies the look after the solved primaries.
-2. **Delivery default is SDR Rec.709 100/100** (`OutputConfiguration.recommended`). HLG output is available with
-   `--hdr`.
-3. **Real-footage evidence is capped.** G.5 limits statistical evidence confidence to 0.5, so automatic exposure/WB
-   changes on real clips are deliberately small (the plan's intent-preservation design). Most of the visible change
-   comes from the look.
-4. **Solver sampling.** Loss evaluation uses 4096 evenly spaced proxy pixels plus the G.5 weighted RGB samples, and
-   at most 192 shadow samples for the noise-gain proxy, instead of all 36,864 proxy pixels. Without this, solving
-   ~100 keyframes would take minutes.
-5. **Validation scope (G.8).** Step-7 validation runs on proxies and weighted samples. It does not re-decode
-   full-resolution keyframes. The fallback order (smoothed baseline → identity, shot reset on exposure slope) follows G.8.
-6. **Event detection** runs the G.4 state machine offline over the stored 99-float features (one record per frame)
-   instead of a 64-record streaming buffer. The results are the same. `.fastStrided` is accepted but analyzed
-   as accurate, with a `fastStridedMode` diagnostic.
-7. **GPU path specifics.** The exporter keeps one frame in flight (`commit` + `waitUntilCompleted`), which matches
-   the constrained-device default. 4:2:0 output renders through one rgba32Float intermediate, then luma/chroma
-   kernels with the C.2 [¼,½,¼] filter. GPU look LUTs must be DWG/DI (the CPU path supports any look profile).
-   A `.reject` user LUT bypasses out-of-domain pixels on the GPU, because a shader cannot throw.
-8. **Chroma siting.** When the source has no siting attachment, the default is type 0 (left), the HEVC default,
-   instead of throwing.
-9. **Canonical JSON** uses `JSONEncoder` with sorted keys and unescaped slashes, plus explicit lowercase-UUID and
-   decimal-string map keys for the timeline. It is not the custom tree encoder G.2 describes, so number formatting
-   may differ.
-10. **AnalysisRecordStore** keeps records in memory with 64-record paging semantics. It does not write JSON Lines
-    to disk. ProxyStore disk spill is implemented and tested.
-
-11. **Detector behavior on handheld footage.** On `PXL_20261114_144005084.mp4` (a moving close-up) the G.4
-    histogram detector labels sustained camera-motion drift as 16 baked "dissolves", giving 13 shots. The plan
-    documents this limitation ("a detection heuristic, not a guarantee"), and I kept the normative thresholds.
-    Visually this is harmless: grades blend linearly across those intervals.
-
-12. **HDR→SDR tone mapping (`ToneMappingMode.hdrToSDR`, added after first delivery).** A.6 alone maps HDR reference
-    white (203 nits) to about 80% SDR linear and squeezes everything brighter into the top 20%. iPhone and Pixel
-    HLG clips hold much of the picture above reference white, so the first SDR exports looked blown out: on
-    `IMG_0909` 22% of a frame was ≥ 230/255, compared with 3% in Apple's own SDR render. HDR sources delivered as SDR
-    now get a whole-range luminance compression, `0.206·y^0.73` with a linear toe below `y = 0.01`, before the A.6
-    shoulder. The constants were fitted to Apple's HLG→SDR rendering (via `AVAssetImageGenerator`) of `IMG_0909`:
-    reference white maps to about 52% code value, and the 1000-nit HLG peak to about 83%. SDR inputs and HDR delivery
-    still use plain A.6, so the normative A.6 vectors are unchanged. CPU and Metal share the curve and the parity test
-    covers it. With the automatic exposure correction (about −0.7 EV on these bright clips), the graded SDR output
-    averages a little darker than Apple's render (for example, a mean of 94 vs. 113 out of 255).
-
-### Not implemented (deferred)
-
-- **Vision**: skin masks, scene-label priors (D.4). Skin loss is zero and priors come from statistics or
-  `priorOverrides`.
-- **Reference matching**: Monge–Kantorovich fitting and the Sliced-OT residual LUT (E.1.3, E.4, G.7 transport).
-  `analyze(referenceURL:)` throws `.invalidConfiguration`. Residual LUT *rendering*, blending, and timeline
-  plumbing are implemented.
-- **Advisor**: the protocol and value types exist, but the REST transport and critique loop do not. Passing an
-  advisor in `.hybrid` mode emits `advisorUnavailable`.
-- **Other facade pieces**: `makeVideoComposition` / `MetalVideoCompositor` (B.5); related-shot matching; MaxCLL
-  two-pass (only `.omit`); H.2 per-keyframe evidence records and residual fingerprints.
-- **Phase artifacts and long tests**: phase reports per phase, Python golden generator, memory plateau and
-  long-duration tests, iPhone and EDR checks.
-
-## Token / session log
-
-- 2026-12-07 — Implementation, tests, and example grades finished in one session. The session never ran out of
-  tokens, so there was no pause or resume.
+AutoColorKit is released under the [MIT License](LICENSE).

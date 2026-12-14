@@ -1,0 +1,51 @@
+# AutoColorKit CI (UPDATES.md "Verification Plan"). Runs on macOS with Xcode (Metal, AVFoundation, Vision).
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Statelessness lint (Look layer, L4)
+        run: python3 Tools/lint_statelessness.py Sources/AutoColorCore/Look Sources/AutoColorRender/Look
+      - name: Build
+        run: swift build
+      - name: Test with coverage
+        run: swift test --enable-code-coverage
+      - name: Coverage gate (>= 80% per library module, H.6)
+        run: python3 Tools/check_coverage.py "$(swift test --show-codecov-path)"
+      - name: Release build and CLI
+        run: |
+          swift build -c release
+          .build/release/autocolor looks
+      - name: iOS 17 minimum-deployment build
+        run: >
+          xcodebuild -scheme AutoColorKit -destination 'generic/platform=iOS' -derivedDataPath .build/ios
+          CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=17.0 build
+      - name: macOS 14 minimum-deployment build
+        run: >
+          xcodebuild -scheme AutoColorKit -destination 'platform=macOS' -derivedDataPath .build/macos
+          CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0 build
+
+  goldens:
+    # Regenerates independent goldens and fails if committed files drift (tests never run Python themselves).
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m venv .venv-golden
+          .venv-golden/bin/pip install -r Tools/golden/requirements.txt -r Tools/conformance/requirements.txt
+          .venv-golden/bin/python Tools/golden/generate_golden.py
+          .venv-golden/bin/python Tools/conformance/generate_solver_goldens.py
+          python3 Tools/golden/make_format_corpus.py
+          git diff --exit-code Tests/
+      - name: OpenColorIO cross-tool check of exported .cube / .clf / .cc
+        run: |
+          .venv-golden/bin/pip install opencolorio
+          .venv-golden/bin/python Tools/crosscheck/ocio_crosscheck.py

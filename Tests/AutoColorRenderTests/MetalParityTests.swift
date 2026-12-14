@@ -128,6 +128,10 @@ struct MetalParityTests {
 struct ExportTests {
     @Test("Streams a synthetic SDR asset with correct tags, timing, and frame count", arguments: [ExportCodec.hevcMain10, .hevc8Bit, .proRes422])
     func export(codec: ExportCodec) async throws {
+        // Devices without an encoder (e.g. ProRes on the iOS Simulator / non-Pro iPhones) must report it, not fail later.
+        do { try VideoGradeExporter.checkEncoderAvailable(codec) } catch AutoColorError.encoderUnavailable {
+            return
+        }
         let src = Fixtures.temporaryURL("src.mov")
         let out = Fixtures.temporaryURL("out.mov")
         defer { try? FileManager.default.removeItem(at: src); try? FileManager.default.removeItem(at: out) }
@@ -184,10 +188,30 @@ struct ExportTests {
         let pq = fd([kCMFormatDescriptionExtension_ColorPrimaries as String: kCMFormatDescriptionColorPrimaries_ITU_R_2020,
                      kCMFormatDescriptionExtension_TransferFunction as String: kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ])
         #expect(try AssetInspector.detectProfile(pq, override: nil, allowSDRFallback: false).profile.transferFunction == .pq)
-        let p3 = fd([kCMFormatDescriptionExtension_ColorPrimaries as String: kCMFormatDescriptionColorPrimaries_P3_D65])
+        let p3 = fd([kCMFormatDescriptionExtension_ColorPrimaries as String: kCMFormatDescriptionColorPrimaries_P3_D65,
+                     kCMFormatDescriptionExtension_TransferFunction as String: kCMFormatDescriptionTransferFunction_ITU_R_709_2])
         #expect(try AssetInspector.detectProfile(p3, override: nil, allowSDRFallback: false).profile.primaries == .displayP3)
+        let p3Untagged = fd([kCMFormatDescriptionExtension_ColorPrimaries as String: kCMFormatDescriptionColorPrimaries_P3_D65])
+        #expect(throws: AutoColorError.self) { try AssetInspector.detectProfile(p3Untagged, override: nil, allowSDRFallback: false) }
+        let appleLog = try AssetInspector.detectProfile(empty, override: nil, allowSDRFallback: false, hints: .init(appleLog: true))
+        #expect(appleLog.profile.transferFunction == .appleLog && appleLog.profile.primaries == .rec2020 && appleLog.confidence == 0.95)
+        let dv = try AssetInspector.detectProfile(hlg, override: nil, allowSDRFallback: false, hints: .init(dolbyVision: true))
+        #expect(dv.confidence == 0.95 && dv.diagnostics.contains { $0.code == "dolbyVisionBaseLayerUsed" })
+        // Untagged HEVC Main 10 (hvcC profile_idc 2, bitDepthLumaMinus8 = 2) is 10-bit and must not use the 8-bit SDR fallback.
+        var hvcC = [UInt8](repeating: 0, count: 23)
+        hvcC[0] = 1
+        hvcC[1] = 0x02
+        hvcC[17] = 2
+        hvcC[18] = 2
+        let main10 = fd([kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String: ["hvcC": Data(hvcC)]])
+        #expect(throws: AutoColorError.self) { try AssetInspector.detectProfile(main10, override: nil, allowSDRFallback: true) }
+        #expect(try AssetInspector.detectProfile(main10, override: .rec2020HLG, allowSDRFallback: true).bitDepth == 10)
+        let dvAtoms = fd([kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String: ["dvvC": Data([1, 0])]])
+        #expect(AssetInspector.dolbyVisionAtoms(dvAtoms))
         let sited = fd([kCMFormatDescriptionExtension_ChromaLocationTopField as String: kCMFormatDescriptionChromaLocation_Center])
         #expect(AssetInspector.chromaSiting(sited, override: nil) == .center)
+        #expect(AssetInspector.chromaSitingDiagnostic(sited, override: .left)?.code == "chromaSitingOverride")
+        #expect(AssetInspector.chromaSitingDiagnostic(sited, override: .center) == nil)
         #expect(AssetInspector.chromaSiting(empty, override: .topLeft) == .topLeft)
         #expect(AssetInspector.chromaSiting(empty, override: nil) == .left)
     }

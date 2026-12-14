@@ -97,7 +97,7 @@ struct RefinementTests {
         var d = [Diagnostic]()
         let base = AnalyticalBaselineStrategy().solve(ev, confidence: c, diagnostics: &d)
         let (p, evals, _) = IterativeRefinementStrategy().refine(ev, base: base, previous: nil, dt: 0, c: c)
-        #expect(evals <= 80)
+        #expect(evals <= IterativeRefinementStrategy.defaultBudget)
         let m = ev.measure(p)
         #expect(abs(m.p50DI - 0.33) <= 0.026, "p50 \(m.p50DI)")
     }
@@ -149,15 +149,14 @@ struct RefinementTests {
         var d = [Diagnostic]()
         let base = AnalyticalBaselineStrategy().solve(ev, confidence: c, diagnostics: &d)
         let fwd = IterativeRefinementStrategy()
-        let rev = IterativeRefinementStrategy(order: OptimizationCoordinate.allCases.reversed())
+        let rev = IterativeRefinementStrategy(order: OptimizationCoordinate.standard.reversed())
         let l1 = fwd.refine(ev, base: base, previous: nil, dt: 0, c: c).loss
         let l2 = rev.refine(ev, base: base, previous: nil, dt: 0, c: c).loss
-        // Measured 0.0191 (forward) vs 0.0209 (reversed): 9.6% > the 5% F.1 limit. Per G.6/H.6 this is reported as a
-        // solver/specification failure (Docs/spec-defects.md SD-2), not fixed by removing a coupled parameter.
-        #expect(l1.isFinite && l2.isFinite && abs(l1 - l2) < 0.01, "\(l1) vs \(l2)")
-        withKnownIssue("SD-2: F.1 evaluation-order stability exceeds 5% on the -2 EV chart") {
-            #expect(abs(l1 - l2) / max(l1, 1e-4) <= 0.05, "\(l1) vs \(l2)")
-        }
+        // Plain G.6 stops at 0.0191 (forward) vs 0.0209 (reversed), 9.6% apart, because the steps are halved and the descent
+        // stops before trying them. With restarts and the 200-evaluation default, both orders reach the same minimum
+        // (SD-2, README decision 25).
+        #expect(l1.isFinite && l2.isFinite)
+        #expect(abs(l1 - l2) / max(l1, 1e-4) <= 0.05, "\(l1) vs \(l2)")
     }
 
     @Test("Smoothing is Jacobi, within shot, and reprojected to trust bounds")
@@ -199,7 +198,7 @@ struct HybridTests {
                                                  full: img.map { SIMD4<Float>($0, 1) }, width: 320, height: 180, output: ot)
             let ref = try await ps.store(pixels: proxy.flatMap { [Float16($0.x), Float16($0.y), Float16($0.z), 1] },
                                          timestamp: s.timestamp, shotID: 0)
-            await rs.append(s, proxy: ref)
+            try await rs.append(s, proxy: ref)
             _ = i
         }
         let scene = AnalyzedScene(assetURL: nil, sourceSHA256: String(repeating: "c", count: 64),

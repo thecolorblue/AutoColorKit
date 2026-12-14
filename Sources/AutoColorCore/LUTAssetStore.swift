@@ -12,7 +12,15 @@ public struct LUTAssetStore: Sendable {
         let url = root.appendingPathComponent(rel)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = Data(CubeFile.write(loaded.lut).utf8)
-        try data.write(to: url, options: .atomic)
+        if FileManager.default.fileExists(atPath: url.path) {
+            // H.4: identical bytes are idempotent; different bytes under the same ID are an error, never overwritten.
+            let existing = try Data(contentsOf: url)
+            guard existing == data else {
+                throw AutoColorError.invalidConfiguration("LUT asset \(rel) already exists with different contents")
+            }
+        } else {
+            try data.write(to: url, options: .withoutOverwriting)
+        }
         return LUTAssetReference(id: loaded.descriptor.id, relativePath: rel, sha256: Hashing.sha256Hex(data),
                                  descriptor: loaded.descriptor)
     }

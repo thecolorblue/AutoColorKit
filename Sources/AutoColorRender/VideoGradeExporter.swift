@@ -2,6 +2,7 @@
 import AutoColorCore
 import CoreMedia
 import Foundation
+import Metal
 import VideoToolbox
 
 /// Everything the exporter needs to render a frozen timeline.
@@ -31,6 +32,10 @@ package struct ExportJob: Sendable {
 /// Streams reader → Metal renderer → writer (Render and Export Path, C.3, G.9).
 package actor VideoGradeExporter {
     private let processor: MetalColorProcessor
+    /// Measured light levels of the current export (two-pass), attached to every output frame.
+    private var lightLevel: ClipStats?
+    /// Light levels of the last completed export.
+    package private(set) var lastLightLevel: ClipStats?
 
     package init(processor: MetalColorProcessor) { self.processor = processor }
 
@@ -97,21 +102,40 @@ package actor VideoGradeExporter {
     private func run(_ job: ExportJob, progress: (@Sendable (Double) -> Void)?) async throws -> (frames: Int, events: [Diagnostic]) {
         let asset = AVURLAsset(url: job.assetURL)
         let (track, info) = try await AssetInspector.videoTrack(of: asset)
-        let detected = try AssetInspector.detectProfile(info.formatDescription, override: job.inputProfile, allowSDRFallback: true)
+        let hints = await AssetInspector.inputHints(asset: asset, formatDescription: info.formatDescription)
+        let detected = try AssetInspector.detectProfile(info.formatDescription, override: job.inputProfile, allowSDRFallback: true, hints: hints)
         let siting = AssetInspector.chromaSiting(info.formatDescription, override: job.configuration.inputChromaSiting)
         let staticConfig = try GPUStaticConfiguration(inputProfile: job.inputProfile, normalization: job.configuration.inputNormalization,
                                                       output: job.configuration.output, siting: siting)
         let width = Int(info.naturalSize.width), height = Int(info.naturalSize.height)
-        let (settings, writerFormat) = try Self.videoSettings(codec: job.codec, output: job.configuration.output, width: width,
+        var (settings, writerFormat) = try Self.videoSettings(codec: job.codec, output: job.configuration.output, width: width,
                                                               height: height, fps: info.nominalFrameRate)
+        try Self.checkEncoderAvailable(job.codec)
+        Self.propagateGeometry(from: info.formatDescription, into: &settings)
         var events = detected.diagnostics
-        events.append(.make("maxCLLPolicy", "omit"))
+        var lightLevel: ClipStats?
+        if job.configuration.maxCLLPolicy == .twoPass {
+            guard job.configuration.output.profile.isHDR else { throw AutoColorError.invalidConfiguration("SDR output rejects .twoPass MaxCLL policy") }
+            let before = try Hashing.sha256Hex(fileURL: job.assetURL)
+            let stats = try await measureLightLevels(job, asset: asset, track: track, detectedBitDepth: detected.bitDepth, staticConfig: staticConfig)
+            guard try Hashing.sha256Hex(fileURL: job.assetURL) == before else {
+                throw AutoColorError.invalidConfiguration("source changed between MaxCLL passes")
+            }
+            lightLevel = stats
+            let cll = stats.contentLightLevel
+            try Self.applyContentLightLevel(cll, to: &settings, codec: job.codec)
+            events.append(.make("maxCLLPolicy", "twoPass MaxCLL=\(cll.maxCLL) MaxFALL=\(cll.maxFALL) over \(stats.frameCount) frames"))
+        } else {
+            events.append(.make("maxCLLPolicy", "omit"))
+        }
         events.append(.make("encoderSettings", "codec=\(job.codec.rawValue) pixelFormat=\(writerFormat) \(width)x\(height)"))
 
         let writer = try AVAssetWriter(outputURL: job.outputURL, fileType: .mov)
         guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
+            if lightLevel != nil { throw AutoColorError.invalidConfiguration("encoder cannot write measured MaxCLL metadata; select .omit") }
             throw AutoColorError.encoderUnavailable("\(job.codec.rawValue) not accepted by AVAssetWriter")
         }
+        self.lightLevel = lightLevel
         let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         vIn.expectsMediaDataInRealTime = false
         vIn.transform = info.preferredTransform
@@ -124,7 +148,8 @@ package actor VideoGradeExporter {
         guard writer.canAdd(vIn) else { throw AutoColorError.encoderUnavailable("cannot add video input") }
         writer.add(vIn)
 
-        let audio = try await AudioPassthrough.prepare(asset: asset, writer: writer, policy: job.configuration.audioPolicy)
+        let audio = try await AudioPassthrough.prepare(asset: asset, writer: writer, policy: job.configuration.audioPolicy, videoRange: info.timeRange)
+        events += audio?.diagnostics ?? []
         let decodeFormat = AssetInspector.decodePixelFormat(bitDepth: detected.bitDepth, range: job.inputProfile.range)
         let reader = try SequentialVideoReader(asset: asset, track: track, pixelFormat: decodeFormat)
         audio?.start()
@@ -160,6 +185,9 @@ package actor VideoGradeExporter {
         let residualSize = residualSizes.first ?? 2
         let duration = max(info.durationSeconds, 1e-6)
         var frames = 0
+        var oodPixels = 0
+        let budget = job.configuration.strategy.deviceBudget ?? DeviceBudget.detect()
+        let capacity = CapacityController(limit: budget.maxInFlightFrames)
         var videoDone = false
         var audioDone = audio == nil
 
@@ -170,15 +198,7 @@ package actor VideoGradeExporter {
                 if let frame = try reader.next() {
                     let t = min(max(frame.pts.seconds - firstPTS.seconds, 0), job.timeline.durationSeconds)
                     let state = try job.timeline.renderState(at: t)
-                    var look = GPULookState()
-                    if let l = job.userLook {
-                        look.lookEnabled = true
-                        look.lookIntensity = l.descriptor.intensity
-                        look.lookSize = l.lut.size
-                        look.lookDomainMin = l.lut.domainMin
-                        look.lookDomainMax = l.lut.domainMax
-                        look.lookPreserveOutOfDomain = l.descriptor.outOfDomainBehavior != .clampWithDiagnostic
-                    }
+                    var look = job.userLook.map { GPULookState(lut: $0) } ?? GPULookState()
                     let left = state.leftResidualLUT.flatMap { residualBuffers[$0] }
                     let right = state.rightResidualLUT.flatMap { residualBuffers[$0] }
                     look.residualLeft = left != nil
@@ -193,8 +213,14 @@ package actor VideoGradeExporter {
                         throw AutoColorError.memoryBudgetExceeded("output pixel buffer pool exhausted")
                     }
                     attachColor(outPB, job.configuration.output)
-                    try processor.render(source: frame.pixelBuffer, destination: outPB, parameters: params,
-                                         look: lookBuffer, residualLeft: left, residualRight: right)
+                    if let ll = lightLevel { Self.attachLightLevel(outPB, ll.contentLightLevel) }
+                    let permit = try await capacity.acquire()
+                    let ood = try processor.render(source: frame.pixelBuffer, destination: outPB, parameters: params,
+                                                   look: lookBuffer, residualLeft: left, residualRight: right, permit: permit)
+                    if ood > 0, let l = job.userLook, l.descriptor.outOfDomainBehavior == .reject {
+                        throw AutoColorError.lutDomainViolation(min: l.lut.domainMin, max: l.lut.domainMax)
+                    }
+                    oodPixels += ood
                     let pts = CMTime(value: frame.pts.value, timescale: frame.pts.timescale)
                     guard adaptor.append(outPB, withPresentationTime: pts) else {
                         throw AutoColorError.encoderUnavailable(writer.error?.localizedDescription ?? "append failed")
@@ -207,9 +233,9 @@ package actor VideoGradeExporter {
                 }
                 progressed = true
             }
-            if let audio, !audioDone, audio.input.isReadyForMoreMediaData {
-                audioDone = try !audio.appendNext()
-                progressed = true
+            if let audio, !audioDone {
+                if try audio.pump() { progressed = true }
+                audioDone = audio.isFinished
             }
             if !progressed { try await Task.sleep(nanoseconds: 1_000_000) }
         }
@@ -218,7 +244,124 @@ package actor VideoGradeExporter {
             throw AutoColorError.encoderUnavailable(writer.error?.localizedDescription ?? "writer did not complete")
         }
         progress?(1)
-        return (frames, events)
+        lastLightLevel = lightLevel
+        var out = events
+        if oodPixels > 0 {
+            out.append(.make("lutClampedOutOfDomain", "\(oodPixels) pixel(s) fell outside the user LUT domain"))
+        }
+        return (frames, out)
+    }
+
+    // MARK: Encoder, geometry and light-level metadata
+
+    /// `VTCopyVideoEncoderList` check before starting (C.3).
+    static func checkEncoderAvailable(_ codec: ExportCodec) throws {
+        let type: CMVideoCodecType = switch codec {
+        case .hevcMain10, .hevc8Bit: kCMVideoCodecType_HEVC
+        case .proRes422: kCMVideoCodecType_AppleProRes422
+        case .proRes422HQ: kCMVideoCodecType_AppleProRes422HQ
+        case .proRes4444: kCMVideoCodecType_AppleProRes4444
+        }
+        var list: CFArray?
+        guard VTCopyVideoEncoderList(nil, &list) == noErr, let encoders = list as? [[String: Any]] else { return }
+        let available = encoders.contains { ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == type }
+        guard available else { throw AutoColorError.encoderUnavailable("no \(codec.rawValue) encoder on this device") }
+    }
+
+    /// Preserves clean aperture and pixel aspect ratio (G.9).
+    static func propagateGeometry(from fd: CMFormatDescription, into settings: inout [String: Any]) {
+        let ext = CMFormatDescriptionGetExtensions(fd) as? [String: Any] ?? [:]
+        func number(_ v: Any?) -> Int? {
+            if let n = v as? NSNumber { return n.intValue }
+            if let a = v as? [NSNumber], a.count == 2, a[1].doubleValue != 0 { return Int((a[0].doubleValue / a[1].doubleValue).rounded()) }
+            return nil
+        }
+        if let ca = ext[kCMFormatDescriptionExtension_CleanAperture as String] as? [String: Any],
+           let w = number(ca[kCMFormatDescriptionKey_CleanApertureWidth as String]), let h = number(ca[kCMFormatDescriptionKey_CleanApertureHeight as String]) {
+            settings[AVVideoCleanApertureKey] = [
+                AVVideoCleanApertureWidthKey: w, AVVideoCleanApertureHeightKey: h,
+                AVVideoCleanApertureHorizontalOffsetKey: number(ca[kCMFormatDescriptionKey_CleanApertureHorizontalOffset as String]) ?? 0,
+                AVVideoCleanApertureVerticalOffsetKey: number(ca[kCMFormatDescriptionKey_CleanApertureVerticalOffset as String]) ?? 0,
+            ]
+        }
+        if let par = ext[kCMFormatDescriptionExtension_PixelAspectRatio as String] as? [String: Any],
+           let hs = number(par[kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing as String]),
+           let vs = number(par[kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing as String]) {
+            settings[AVVideoPixelAspectRatioKey] = [AVVideoPixelAspectRatioHorizontalSpacingKey: hs, AVVideoPixelAspectRatioVerticalSpacingKey: vs]
+        }
+    }
+
+    /// CTA-861.3 content light level payload: big-endian UInt16 MaxCLL, MaxFALL.
+    static func lightLevelData(_ cll: (maxCLL: Int, maxFALL: Int)) -> Data {
+        let a = UInt16(cll.maxCLL).bigEndian, b = UInt16(cll.maxFALL).bigEndian
+        return withUnsafeBytes(of: a) { Data($0) } + withUnsafeBytes(of: b) { Data($0) }
+    }
+
+    static func applyContentLightLevel(_ cll: (maxCLL: Int, maxFALL: Int), to settings: inout [String: Any], codec: ExportCodec) throws {
+        guard codec == .hevcMain10 else { return } // ProRes carries it as a per-frame attachment.
+        var props = settings[AVVideoCompressionPropertiesKey] as? [String: Any] ?? [:]
+        props[kVTCompressionPropertyKey_ContentLightLevelInfo as String] = lightLevelData(cll)
+        settings[AVVideoCompressionPropertiesKey] = props
+    }
+
+    static func attachLightLevel(_ pb: CVPixelBuffer, _ cll: (maxCLL: Int, maxFALL: Int)) {
+        CVBufferSetAttachment(pb, kCVImageBufferContentLightLevelInfoKey, lightLevelData(cll) as CFData, .shouldPropagate)
+    }
+
+    /// Pass 1 of `.twoPass`: renders every frame with the frozen render state and measures output light levels with
+    /// the H.4 GPU reductions.
+    private func measureLightLevels(_ job: ExportJob, asset: AVAsset, track: AVAssetTrack, detectedBitDepth: Int,
+                                    staticConfig: GPUStaticConfiguration) async throws -> ClipStats {
+        let library = try LookShaderLibrary(device: processor.device)
+        guard let queue = processor.device.makeCommandQueue() else { throw AutoColorError.invalidConfiguration("command queue") }
+        var cacheOut: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(nil, nil, processor.device, nil, &cacheOut)
+        guard let cache = cacheOut else { throw AutoColorError.invalidConfiguration("texture cache") }
+        let reader = try SequentialVideoReader(asset: asset, track: track,
+                                               pixelFormat: AssetInspector.decodePixelFormat(bitDepth: detectedBitDepth, range: job.inputProfile.range))
+        defer { reader.cancel() }
+        let lookBuffer = try job.userLook.map { try processor.upload($0.lut) }
+        let residualBuffers = try job.residuals.mapValues { try processor.upload($0) }
+        let outSpace = ColorSpace(output: job.configuration.output)
+        var stats = ClipStats.empty
+        var firstPTS: MediaTimestamp?
+        while let frame = try reader.next() {
+            try Task.checkCancellation()
+            let first = firstPTS ?? frame.pts
+            firstPTS = first
+            let t = min(max(frame.pts.seconds - first.seconds, 0), job.timeline.durationSeconds)
+            let state = try job.timeline.renderState(at: t)
+            var look = job.userLook.map { GPULookState(lut: $0) } ?? GPULookState()
+            let left = state.leftResidualLUT.flatMap { residualBuffers[$0] }, right = state.rightResidualLUT.flatMap { residualBuffers[$0] }
+            look.residualLeft = left != nil
+            look.residualRight = right != nil
+            look.residualMix = state.residualMix
+            look.residualSize = job.residuals.values.first?.size ?? 2
+            let layout = try SourcePixelLayout.from(pixelFormat: CVPixelBufferGetPixelFormatType(frame.pixelBuffer))
+            let params = GPUParameterBlock.make(config: staticConfig, layout: layout, grade: state.parameters, look: look)
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(nil, CVPixelBufferGetWidth(frame.pixelBuffer), CVPixelBufferGetHeight(frame.pixelBuffer), kCVPixelFormatType_64RGBAHalf,
+                                [kCVPixelBufferMetalCompatibilityKey as String: true, kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]] as CFDictionary, &pb)
+            guard let rendered = pb else { throw AutoColorError.memoryBudgetExceeded("two-pass render buffer") }
+            try processor.render(source: frame.pixelBuffer, destination: rendered, parameters: params, look: lookBuffer, residualLeft: left, residualRight: right)
+            var tex: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, rendered, nil, .rgba16Float, CVPixelBufferGetWidth(rendered),
+                                                            CVPixelBufferGetHeight(rendered), 0, &tex) == kCVReturnSuccess,
+                  let tex, let mtl = CVMetalTextureGetTexture(tex), let cb = queue.makeCommandBuffer() else {
+                throw AutoColorError.invalidConfiguration("cannot wrap rendered frame")
+            }
+            let handle = try autoreleasepool { try HDRStatistics.measure(mtl, space: outSpace, commandBuffer: cb, library: library) }
+            Self.commitAndWait(cb)
+            withExtendedLifetime(tex) {}
+            stats = HDRStatistics.merge(stats, handle.result())
+        }
+        return stats
+    }
+
+    /// Synchronous submit-and-wait (one frame in flight on this path).
+    static func commitAndWait(_ cb: MTLCommandBuffer) {
+        cb.commit()
+        cb.waitUntilCompleted()
     }
 
     private func attachColor(_ pb: CVPixelBuffer, _ out: OutputConfiguration) {
@@ -230,41 +373,27 @@ package actor VideoGradeExporter {
     }
 }
 
-/// Audio passthrough (C.3 `.passthroughOnly`). Owned by the exporter task.
-final class AudioPassthrough {
+/// One audio track's reader → writer pipe (C.3). Owned by the exporter task.
+final class AudioTrackPipe {
     let input: AVAssetWriterInput
     private let reader: AVAssetReader
     private let output: AVAssetReaderTrackOutput
+    private(set) var finished = false
 
-    private init(input: AVAssetWriterInput, reader: AVAssetReader, output: AVAssetReaderTrackOutput) {
+    init(input: AVAssetWriterInput, reader: AVAssetReader, output: AVAssetReaderTrackOutput) {
         self.input = input
         self.reader = reader
         self.output = output
-    }
-
-    static func prepare(asset: AVAsset, writer: AVAssetWriter, policy: AudioExportPolicy) async throws -> AudioPassthrough? {
-        if policy == .omit { return nil }
-        let tracks = try await asset.loadTracks(withMediaType: .audio)
-        guard let track = tracks.first else { return nil }
-        if tracks.count > 1 { throw AutoColorError.unsupportedAudioTrack("multiple audio tracks are not supported in this build") }
-        let formats = try await track.load(.formatDescriptions)
-        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: formats.first)
-        input.expectsMediaDataInRealTime = false
-        guard writer.canAdd(input) else { throw AutoColorError.unsupportedAudioTrack("writer cannot pass through audio format") }
-        writer.add(input)
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-        guard reader.canAdd(output) else { throw AutoColorError.unsupportedAudioTrack("reader cannot output audio track") }
-        reader.add(output)
-        return AudioPassthrough(input: input, reader: reader, output: output)
     }
 
     func start() { reader.startReading() }
 
     /// Appends one sample; returns false when finished.
     func appendNext() throws -> Bool {
+        guard !finished else { return false }
         guard let sb = output.copyNextSampleBuffer() else {
             input.markAsFinished()
+            finished = true
             if reader.status == .failed { throw AutoColorError.unsupportedAudioTrack(reader.error?.localizedDescription ?? "audio read failed") }
             return false
         }
@@ -273,4 +402,71 @@ final class AudioPassthrough {
     }
 
     func cancel() { reader.cancelReading() }
+}
+
+/// All audio tracks of the export (C.3 `AudioExportPolicy`). Every compatible track is preserved with its start
+/// offset; samples are trimmed to the video time range, never stretched or downmixed.
+final class AudioPassthrough {
+    let pipes: [AudioTrackPipe]
+    private(set) var diagnostics: [Diagnostic] = []
+
+    private init(pipes: [AudioTrackPipe], diagnostics: [Diagnostic]) {
+        self.pipes = pipes
+        self.diagnostics = diagnostics
+    }
+
+    static func prepare(asset: AVAsset, writer: AVAssetWriter, policy: AudioExportPolicy, videoRange: CMTimeRange) async throws -> AudioPassthrough? {
+        if policy == .omit { return nil }
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard !tracks.isEmpty else { return nil }
+        var pipes = [AudioTrackPipe]()
+        var diags = [Diagnostic]()
+        for (i, track) in tracks.enumerated() {
+            let formats = try await track.load(.formatDescriptions)
+            guard let fd = formats.first else { throw AutoColorError.unsupportedAudioTrack("audio track \(i) has no format") }
+            var input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: fd)
+            var readerSettings: [String: Any]?
+            if !writer.canAdd(input) {
+                guard policy == .passthroughOrAAC else {
+                    throw AutoColorError.unsupportedAudioTrack("audio track \(i) cannot be passed through (.passthroughOnly)")
+                }
+                let channels = Int(CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee.mChannelsPerFrame ?? 0)
+                guard channels == 1 || channels == 2 else {
+                    throw AutoColorError.unsupportedAudioTrack("audio track \(i) has \(channels) channels; only mono/stereo may fall back to AAC")
+                }
+                input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: channels, AVSampleRateKey: 48_000,
+                    AVEncoderBitRateKey: channels == 1 ? 128_000 : 256_000,
+                ])
+                guard writer.canAdd(input) else { throw AutoColorError.unsupportedAudioTrack("AAC fallback rejected for track \(i)") }
+                readerSettings = [AVFormatIDKey: kAudioFormatLinearPCM]
+                diags.append(.make("encoderSettings", "audio track \(i) re-encoded as AAC-LC \(channels)ch 48 kHz"))
+            }
+            input.expectsMediaDataInRealTime = false
+            writer.add(input)
+            let reader = try AVAssetReader(asset: asset)
+            reader.timeRange = videoRange
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: readerSettings)
+            guard reader.canAdd(output) else { throw AutoColorError.unsupportedAudioTrack("reader cannot output audio track \(i)") }
+            reader.add(output)
+            pipes.append(AudioTrackPipe(input: input, reader: reader, output: output))
+        }
+        return AudioPassthrough(pipes: pipes, diagnostics: diags)
+    }
+
+    func start() { pipes.forEach { $0.start() } }
+
+    var isFinished: Bool { pipes.allSatisfy(\.finished) }
+
+    /// Appends at most one sample per ready track; returns whether anything progressed.
+    func pump() throws -> Bool {
+        var progressed = false
+        for p in pipes where !p.finished && p.input.isReadyForMoreMediaData {
+            _ = try p.appendNext()
+            progressed = true
+        }
+        return progressed
+    }
+
+    func cancel() { pipes.forEach { $0.cancel() } }
 }

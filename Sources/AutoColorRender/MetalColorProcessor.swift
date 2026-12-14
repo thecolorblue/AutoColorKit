@@ -7,11 +7,13 @@ import os
 /// Loads the single bundled shader source and compiles it with safe math (B.1).
 package enum MetalShaderLibrary {
     package static func load(device: MTLDevice) throws -> MTLLibrary {
-        if let lib = try? device.makeDefaultLibrary(bundle: Bundle.module), lib.functionNames.contains("renderToRGBA") {
+        // B.1 path 1: precompiled metallib (Xcode builds). Require the newest kernel so a stale library is never used.
+        if let lib = try? device.makeDefaultLibrary(bundle: Bundle.module), lib.functionNames.contains("look_apply_rgba") {
             return lib
         }
-        guard let url = Bundle.module.url(forResource: "AutoColor", withExtension: "metal", subdirectory: "Shaders")
-            ?? Bundle.module.url(forResource: "AutoColor", withExtension: "metal") else {
+        // B.1 path 2: compile the single shader source (`swift test`). `.process` places it at the bundle root.
+        guard let url = Bundle.module.url(forResource: "AutoColor", withExtension: "metal")
+            ?? Bundle.module.url(forResource: "AutoColor", withExtension: "metal", subdirectory: "Shaders") else {
             throw AutoColorError.shaderCompilationFailed("AutoColor.metal not found in bundle")
         }
         let source = try String(contentsOf: url, encoding: .utf8)
@@ -29,10 +31,9 @@ package enum MetalShaderLibrary {
     }
 }
 
-/// Bounded single-entry cache for the intermediate RGB texture, guarded by its own lock.
-private final class TextureSlot: @unchecked Sendable {
-    let lock = NSLock()
-    var texture: MTLTexture?
+/// Bounded single-entry cache for the intermediate RGB texture (instance-scoped, never global).
+private final class TextureSlot: Sendable {
+    let state = OSAllocatedUnfairLock<MTLTexture?>(uncheckedState: nil)
 }
 
 /// A LUT table uploaded to a GPU buffer.
@@ -135,22 +136,39 @@ package final class MetalColorProcessor: @unchecked Sendable {
     }
 
     private func intermediateTexture(width: Int, height: Int) throws -> MTLTexture {
-        intermediate.lock.lock()
-        defer { intermediate.lock.unlock() }
-        if let t = intermediate.texture, t.width == width, t.height == height { return t }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false)
-        d.usage = [.shaderRead, .shaderWrite]
-        d.storageMode = .private
-        guard let t = device.makeTexture(descriptor: d) else { throw AutoColorError.memoryBudgetExceeded("intermediate texture") }
-        intermediate.texture = t
-        return t
+        let device = device
+        return try intermediate.state.withLockUnchecked { slot -> MTLTexture in
+            if let t = slot, t.width == width, t.height == height { return t }
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            guard let t = device.makeTexture(descriptor: d) else { throw AutoColorError.memoryBudgetExceeded("intermediate texture") }
+            slot = t
+            return t
+        }
     }
 
     // MARK: Rendering
 
     /// Renders `source` into `destination` (BGRA, RGBA half, or 10-bit 4:2:0) and waits for GPU completion.
+    /// Returns the number of pixels whose user-LUT input was outside the LUT domain (H.4 OOD counter).
+    @discardableResult
     package func render(source: CVPixelBuffer, destination: CVPixelBuffer, parameters: [Float],
-                        look: GPULUTBuffer?, residualLeft: GPULUTBuffer?, residualRight: GPULUTBuffer?) throws {
+                        look: GPULUTBuffer?, residualLeft: GPULUTBuffer?, residualRight: GPULUTBuffer?,
+                        permit: CapacityController.Permit? = nil) throws -> Int {
+        try autoreleasepool {
+            try renderUnpooled(source: source, destination: destination, parameters: parameters, look: look, residualLeft: residualLeft,
+                               residualRight: residualRight, permit: permit)
+        }
+    }
+
+    private func renderUnpooled(source: CVPixelBuffer, destination: CVPixelBuffer, parameters: [Float],
+                                look: GPULUTBuffer?, residualLeft: GPULUTBuffer?, residualRight: GPULUTBuffer?,
+                                permit: CapacityController.Permit?) throws -> Int {
+        // C.4: the caller's permit is released on every pre-submission exit; after submission only GPU completion
+        // releases it (installed below before `commit`).
+        var submitted = false
+        defer { if !submitted { permit?.release() } }
         let layout = try SourcePixelLayout.from(pixelFormat: CVPixelBufferGetPixelFormatType(source))
         let retain = Retained()
         let (p0, p1) = try sourceTextures(source, layout: layout, retain: retain)
@@ -178,6 +196,9 @@ package final class MetalColorProcessor: @unchecked Sendable {
         enc.setBuffer(look?.buffer ?? placeholder, offset: 0, index: 1)
         enc.setBuffer(residualLeft?.buffer ?? placeholder, offset: 0, index: 2)
         enc.setBuffer(residualRight?.buffer ?? placeholder, offset: 0, index: 3)
+        guard let counter = device.makeBuffer(length: 4, options: .storageModeShared) else { throw AutoColorError.memoryBudgetExceeded("OOD counter") }
+        counter.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+        enc.setBuffer(counter, offset: 0, index: 4)
         enc.setTexture(p0, index: 0)
         enc.setTexture(p1, index: 1)
         enc.setTexture(rgbTarget, index: 2)
@@ -192,7 +213,10 @@ package final class MetalColorProcessor: @unchecked Sendable {
             dispatch(enc, chromaPSO, width: w / 2, height: h / 2)
         }
         enc.endEncoding()
+        if let permit { cb.addCompletedHandler { _ in permit.release() } }
+        submitted = true
         try commitAndWait(cb, retaining: retain)
+        return Int(counter.contents().load(as: UInt32.self))
     }
 
     private func commitAndWait(_ cb: MTLCommandBuffer, retaining: Retained) throws {
@@ -205,6 +229,14 @@ package final class MetalColorProcessor: @unchecked Sendable {
     /// Converts a source surface to full-resolution linear DWG (identity grade) plus an exact box-filtered proxy.
     package func analyze(source: CVPixelBuffer, parameters: [Float], proxyWidth: Int, proxyHeight: Int,
                          includeFullResolution: Bool) throws -> (full: [SIMD4<Float>]?, proxy: [SIMD4<Float>], width: Int, height: Int) {
+        try autoreleasepool {
+            try analyzeUnpooled(source: source, parameters: parameters, proxyWidth: proxyWidth, proxyHeight: proxyHeight,
+                                includeFullResolution: includeFullResolution)
+        }
+    }
+
+    private func analyzeUnpooled(source: CVPixelBuffer, parameters: [Float], proxyWidth: Int, proxyHeight: Int,
+                                 includeFullResolution: Bool) throws -> (full: [SIMD4<Float>]?, proxy: [SIMD4<Float>], width: Int, height: Int) {
         let layout = try SourcePixelLayout.from(pixelFormat: CVPixelBufferGetPixelFormatType(source))
         let retain = Retained()
         let (p0, p1) = try sourceTextures(source, layout: layout, retain: retain)

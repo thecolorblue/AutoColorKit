@@ -3,6 +3,7 @@
 import AutoColorRender
 import AutoColorTestSupport
 import Foundation
+import simd
 import Testing
 
 @Suite("G.4 event detection")
@@ -188,12 +189,33 @@ struct StoreTests {
                                    noise: NoiseProfile(sigmaDI: .zero, sampleCount: .zero), rgbSamples: [], identityClipFraction: 0,
                                    priors: SceneSemanticPriors(), skinMaskConfidence: 0, proxyLumaDI: .empty, fullResLumaDI: .empty,
                                    proxyPixelCount: 0, eligibleMidtonePixelCount: 0, chromaVariance: 0, shadesOfGray: SIMD3(1, 1, 1))
-        await rs.append(s, proxy: ProxyReference(index: 0, timestamp: s.timestamp, shotID: 1))
-        #expect(try await rs.statistics(shotID: 1, page: 0).count == 1)
+        // 3 shots × 150 records: disk-backed from the first append, paged by 64, at most two pages in RAM.
+        for shot in 0..<3 {
+            for k in 0..<150 {
+                var r = s
+                r.shotID = shot
+                r.timestamp = MediaTimestamp(value: Int64(k), timescale: 24)
+                r.meanDI = Double(shot * 1000 + k)
+                try await rs.append(r, proxy: ProxyReference(index: shot * 150 + k, timestamp: r.timestamp, shotID: shot))
+            }
+        }
+        let dir = try #require(await rs.backingDirectory)
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("records.jsonl").path))
+        let idxSize = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("records.idx").path)[.size] as? Int
+        #expect(idxSize == 450 * 8, "fixed-width UInt64 offsets")
+        let p0 = try await rs.statistics(shotID: 1, page: 0), p2 = try await rs.statistics(shotID: 1, page: 2)
+        #expect(p0.count == 64 && p2.count == 150 - 128 && p0[0].meanDI == 1000 && p2.last?.meanDI == 1149)
+        _ = try await rs.statistics(shotID: 2, page: 1)
+        #expect(await rs.cachedPageCount == 2)
         #expect(try await rs.statistics(shotID: 1, page: 3).isEmpty)
-        #expect(try await rs.proxies(shotID: 1, page: 0).count == 1)
+        #expect(try await rs.proxies(shotID: 2, page: 0).first?.index == 300)
+        #expect(try await rs.allStatistics(shotID: 0).count == 150)
         await #expect(throws: AutoColorError.self) { try await rs.statistics(shotID: 1, page: -1) }
-        await rs.close()
+        // Out-of-order shots are rejected.
+        await #expect(throws: AutoColorError.self) { try await rs.append(s, proxy: ProxyReference(index: 0, timestamp: s.timestamp, shotID: 1)) }
+        try await rs.close()
+        try await rs.close() // idempotent
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
         await #expect(throws: AutoColorError.self) { try await rs.proxies(shotID: 1, page: 0) }
     }
 }
@@ -219,5 +241,60 @@ struct VideoAnalyzerTests {
         #expect(scene.diagnostics.contains { $0.code == "fastStridedMode" })
         #expect(scene.sourceSHA256.count == 64)
         try await scene.proxyStore.close()
+    }
+}
+
+@Suite("G.4 streaming detector")
+struct StreamingDetectorTests {
+    /// Synthetic feature stream with cuts, a flash, a dissolve and noise.
+    static func stream() -> [FrameFeature] {
+        var rng = SplitMix64(seed: 0x57E4_0001)
+        func feature(_ level: Double) -> FrameFeature {
+            var h = [Float](repeating: 0, count: 96)
+            for c in 0..<3 {
+                let jitter = rng.nextUniform() * 0.02
+                let bin = min(31, Int((level + jitter) * 32))
+                h[c * 32 + bin] = 1
+            }
+            return FrameFeature(histogram: h, meanDI: level)
+        }
+        var out = [FrameFeature]()
+        for i in 0..<400 {
+            let level: Double
+            switch i {
+            case 0..<100: level = 0.2
+            case 100..<103: level = 0.9          // flash
+            case 103..<200: level = 0.2
+            case 200..<260: level = 0.2 + 0.5 * Double(i - 200) / 60 // dissolve-like ramp
+            case 260..<330: level = 0.7
+            default: level = 0.4                 // cut
+            }
+            out.append(feature(level))
+        }
+        return out
+    }
+
+    @Test("Bounded streaming detection equals the offline state machine and never buffers more than 64 features")
+    func equivalence() {
+        let features = Self.stream()
+        let offline = EventDetector().detect(features: features)
+        var streaming = StreamingEventDetector()
+        for f in features { streaming.push(f) }
+        let peak = streaming.peakBuffered
+        let online = streaming.finish()
+        #expect(online == offline)
+        #expect(peak <= StreamingEventDetector.capacity)
+        #expect(!offline.hardCuts.isEmpty || !offline.dissolves.isEmpty || !offline.flashes.isEmpty)
+    }
+
+    @Test("Exact box filter preserves the mean and uses area weights")
+    func boxFilter() {
+        let w = 13, h = 7
+        let src = (0..<(w * h)).map { SIMD4<Float>(Float($0 % w), Float($0 / w), 1, 1) }
+        let out = ExactBoxFilter.downsample(src, width: w, height: h, toWidth: 4, toHeight: 3)
+        let meanIn = src.reduce(SIMD3<Double>.zero) { $0 + SIMD3(Double($1.x), Double($1.y), Double($1.z)) } / Double(src.count)
+        let meanOut = out.reduce(SIMD3<Double>.zero, +) / Double(out.count)
+        #expect(simd_length(meanIn - meanOut) < 1e-12)
+        for s in ExactBoxFilter.spans(source: 13, destination: 4) { #expect(abs(s.reduce(0) { $0 + $1.weight } - 1) < 1e-12) }
     }
 }

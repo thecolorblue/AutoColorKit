@@ -111,14 +111,24 @@ public struct GradeParameters: Sendable, Codable, Hashable {
     }
 }
 
-/// The ten-coordinate optimization subset (E.2) addressed by index.
+/// The optimization subset (E.2) addressed by index: ten standard coordinates plus the optional eleventh
+/// `userLUTIntensity` (step 0.10, radius 0.25, bounds 0...1, color group `c_wb`).
 package enum OptimizationCoordinate: Int, CaseIterable, Sendable {
     case exposure, contrast, temperature, tint, highlights, shadows, liftMaster, gammaMaster, saturation, vibrance
+    case userLUTIntensity
 
-    package var initialStep: Double { [0.25, 0.08, 0.10, 0.08, 0.12, 0.12, 0.03, 0.04, 0.10, 0.10][rawValue] }
+    /// The ten E.2 coordinates (the eleventh is opt-in).
+    package static let standard: [OptimizationCoordinate] = Array(allCases.prefix(10))
+
+    /// Coordinates used for a configuration.
+    package static func active(includeUserLUTIntensity: Bool) -> [OptimizationCoordinate] {
+        includeUserLUTIntensity ? allCases : standard
+    }
+
+    package var initialStep: Double { [0.25, 0.08, 0.10, 0.08, 0.12, 0.12, 0.03, 0.04, 0.10, 0.10, 0.10][rawValue] }
 
     /// Trust-region base radius `r_p` (E.2).
-    package var trustRadius: Double { [1.0, 0.25, 0.35, 0.25, 0.35, 0.35, 0.08, 0.12, 0.30, 0.30][rawValue] }
+    package var trustRadius: Double { [1.0, 0.25, 0.35, 0.25, 0.35, 0.35, 0.08, 0.12, 0.30, 0.30, 0.25][rawValue] }
 
     package var isTonal: Bool {
         switch self {
@@ -135,6 +145,7 @@ package enum OptimizationCoordinate: Int, CaseIterable, Sendable {
         case .liftMaster: return -0.25...0.25
         case .gammaMaster: return -0.35...0.35
         case .saturation: return 0...2
+        case .userLUTIntensity: return 0...1
         }
     }
 
@@ -150,6 +161,7 @@ package enum OptimizationCoordinate: Int, CaseIterable, Sendable {
         case .gammaMaster: return Double(p.gammaMaster)
         case .saturation: return Double(p.saturation)
         case .vibrance: return Double(p.vibrance)
+        case .userLUTIntensity: return Double(p.userLUTIntensity)
         }
     }
 
@@ -168,6 +180,7 @@ package enum OptimizationCoordinate: Int, CaseIterable, Sendable {
         case .gammaMaster: q.gammaMaster = f
         case .saturation: q.saturation = f
         case .vibrance: q.vibrance = f
+        case .userLUTIntensity: q.userLUTIntensity = f
         }
         return q
     }

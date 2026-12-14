@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ProcessList compCLFversion="3" id="golden-clf" name="golden">
+  <Description>every supported node</Description>
+  <Matrix inBitDepth="32f" outBitDepth="32f"><Array dim="3 3">0.5 0 0 0 0.5 0 0 0 0.5</Array></Matrix>
+  <Range inBitDepth="32f" outBitDepth="32f"><minInValue>0</minInValue><maxInValue>0.5</maxInValue><minOutValue>0</minOutValue><maxOutValue>1</maxOutValue></Range>
+  <Exponent inBitDepth="32f" outBitDepth="32f" style="basicMirrorFwd"><ExponentParams exponent="2"/></Exponent>
+  <Exponent inBitDepth="32f" outBitDepth="32f" style="basicMirrorRev"><ExponentParams exponent="2"/></Exponent>
+  <Log inBitDepth="32f" outBitDepth="32f" style="log2"/>
+  <Log inBitDepth="32f" outBitDepth="32f" style="antiLog2"/>
+  <ASC_CDL inBitDepth="32f" outBitDepth="32f" style="FwdNoClamp"><SOPNode><Slope>1 1 1</Slope><Offset>0 0 0</Offset><Power>1 1 1</Power></SOPNode><SatNode><Saturation>1</Saturation></SatNode></ASC_CDL>
+  <LUT1D inBitDepth="32f" outBitDepth="32f"><Array dim="2 1">0 1</Array></LUT1D>
+  <LUT3D inBitDepth="32f" outBitDepth="32f" interpolation="trilinear"><Array dim="2 2 2 3">
+0.05 0 0
+0.05 0 1
+0.05 1 0
+0.05 1 1
+0.9500000000000001 0 0
+0.9500000000000001 0 1
+0.9500000000000001 1 0
+0.9500000000000001 1 1
+  </Array></LUT3D>
+</ProcessList>

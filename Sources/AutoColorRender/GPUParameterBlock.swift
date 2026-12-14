@@ -11,7 +11,8 @@ package enum GPUIndex {
     static let resSize = 37, gradeOn = 38, outMode = 39, rMax = 40, outM = 41, outY = 50, outTF = 53
     static let outRefWhite = 54, outPeak = 55, outHLGGamma = 56, outKr = 57, outKb = 58, outRange = 59
     static let lookDMin = 60, lookDMax = 63, inBits = 66, inFormat = 67, inSiting = 68, lookPreserve = 69
-    static let count = 72
+    static let lookMode = 70, lookTF = 71, lookM = 72, lookMInv = 81
+    static let count = 90
 }
 
 /// Decoded pixel layout of a source surface.
@@ -67,8 +68,24 @@ package struct GPULookState: Sendable {
     package var residualRight = false
     package var residualMix: Float = 0
     package var residualSize = 2
+    /// Look-LUT placement: `.completeOutputTransform` replaces A.6 on the GPU (H.3).
+    package var lookPlacement: LUTPlacement = .postPrimaryLook
+    /// Look-LUT input profile (any scene-referred look profile; DWG/DI takes the fast path).
+    package var lookProfile: ColorSpaceProfile = .dwgDI
 
     package init() {}
+
+    /// Look state for a loaded user LUT.
+    package init(lut l: LoadedLUT) {
+        lookEnabled = true
+        lookIntensity = l.descriptor.intensity
+        lookSize = l.lut.size
+        lookDomainMin = l.lut.domainMin
+        lookDomainMax = l.lut.domainMax
+        lookPreserveOutOfDomain = l.descriptor.outOfDomainBehavior != .clampWithDiagnostic
+        lookPlacement = l.descriptor.placement
+        lookProfile = l.descriptor.inputProfile
+    }
 }
 
 package enum GPUParameterBlock {
@@ -123,6 +140,17 @@ package enum GPUParameterBlock {
             p[GPUIndex.resROn] = look.residualRight ? 1 : 0
             p[GPUIndex.resMix] = look.residualMix
             p[GPUIndex.resSize] = Float(look.residualSize)
+            p[GPUIndex.lookMode] = look.lookPlacement == .completeOutputTransform ? 1 : 0
+            p[GPUIndex.lookTF] = transferCode(look.lookProfile.transferFunction)
+            let conv = LookSpaceConverter(profile: look.lookProfile)
+            for (i, v) in conv.fromDWG.rowMajorValues.enumerated() { p[GPUIndex.lookM + i] = Float(v) }
+            for (i, v) in conv.toDWG.rowMajorValues.enumerated() { p[GPUIndex.lookMInv + i] = Float(v) }
+        } else {
+            p[GPUIndex.lookTF] = transferCode(.davinciIntermediate)
+            for i in [0, 4, 8] {
+                p[GPUIndex.lookM + i] = 1
+                p[GPUIndex.lookMInv + i] = 1
+            }
         }
 
         let out = config.output

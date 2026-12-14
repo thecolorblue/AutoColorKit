@@ -2,6 +2,11 @@
 // AutoColorKit — automatic video color correction (see PLAN.md, Appendix B.1).
 import PackageDescription
 
+/// Library code is optimized even in debug builds: the canonical CPU Double solver evaluates all 36,864 proxy pixels
+/// per candidate (G.5), which is impractically slow at -Onone. Tests keep `@testable` access (SwiftPM still passes
+/// -enable-testing in debug).
+let libraryFlags: [SwiftSetting] = [.swiftLanguageMode(.v6), .unsafeFlags(["-O"], .when(configuration: .debug))]
+
 let package = Package(
     name: "AutoColorKit",
     platforms: [.macOS(.v14), .iOS(.v17)],
@@ -10,31 +15,31 @@ let package = Package(
         .executable(name: "autocolor", targets: ["autocolor"]),
     ],
     targets: [
-        .target(name: "AutoColorCore", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "AutoColorCore", swiftSettings: libraryFlags),
         .target(
             name: "AutoColorRender",
             dependencies: ["AutoColorCore"],
-            resources: [.copy("Shaders")],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            resources: [.process("Shaders")],
+            swiftSettings: libraryFlags
         ),
         .target(
             name: "AutoColorAnalysis",
             dependencies: ["AutoColorCore", "AutoColorRender"],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            swiftSettings: libraryFlags
         ),
         .target(
             name: "AutoColorStrategies",
             dependencies: ["AutoColorCore", "AutoColorAnalysis", "AutoColorRender"],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            swiftSettings: libraryFlags
         ),
         .target(
             name: "AutoColorKit",
             dependencies: ["AutoColorCore", "AutoColorRender", "AutoColorAnalysis", "AutoColorStrategies"],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            swiftSettings: libraryFlags
         ),
         .executableTarget(
             name: "autocolor",
-            dependencies: ["AutoColorKit"],
+            dependencies: ["AutoColorKit", "AutoColorCore", "AutoColorAnalysis", "AutoColorStrategies", "AutoColorRender"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .target(
@@ -46,6 +51,7 @@ let package = Package(
         .testTarget(
             name: "AutoColorCoreTests",
             dependencies: ["AutoColorCore", "AutoColorTestSupport"],
+            resources: [.copy("Golden")],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
@@ -61,6 +67,7 @@ let package = Package(
         .testTarget(
             name: "AutoColorStrategiesTests",
             dependencies: ["AutoColorStrategies", "AutoColorAnalysis", "AutoColorCore", "AutoColorTestSupport"],
+            resources: [.copy("Golden")],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(

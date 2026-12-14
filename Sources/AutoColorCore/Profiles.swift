@@ -48,7 +48,8 @@ public struct ColorSpaceProfile: Sendable, Codable, Hashable {
             return Support(sceneReferred: false, input: true, output: true, lookLUT: false)
         case (.rec2020, .appleLog), (.dwg, .davinciIntermediate), (.dwg, .linear), (.acesCG, .linear),
              (.sGamut3, .sLog3), (.sGamut3Cine, .sLog3), (.arriWideGamut3, .arriLogC3),
-             (.canonCinemaGamut, .canonLog3), (.rec2020, .canonLog3):
+             (.canonCinemaGamut, .canonLog3), (.rec2020, .canonLog3),
+             (.acesCG, .acesCCT), (.acesCG, .acesCC), (.acesAP0, .linear):
             return Support(sceneReferred: true, input: true, output: false, lookLUT: true)
         default:
             return nil
@@ -178,7 +179,7 @@ public struct StrategyConfiguration: Sendable, Codable, Hashable {
     public var enableResidualLUT: Bool
     public var deviceBudget: DeviceBudget?
 
-    public init(evaluationBudget: Int = 80, enableVision: Bool = true, enableAdvisorCritique: Bool = false,
+    public init(evaluationBudget: Int = 200, enableVision: Bool = true, enableAdvisorCritique: Bool = false,
                 shotGroups: [[Int]] = [], priorOverrides: [Int: SceneSemanticPriors] = [:],
                 optimizeUserLUTIntensity: Bool = false, enableResidualLUT: Bool = true, deviceBudget: DeviceBudget? = nil) {
         self.evaluationBudget = evaluationBudget
@@ -228,6 +229,33 @@ public struct ColorPipelineConfiguration: Sendable, Codable, Hashable {
             throw AutoColorError.invalidConfiguration("SDR output rejects .twoPass MaxCLL policy")
         }
         if let lut = userLookLUT { try lut.descriptor.validate() }
+        if let m = inputProfile?.ycbcrMatrix {
+            let expected: YCbCrMatrix? = switch inputProfile!.primaries {
+            case .rec709, .displayP3: .bt709
+            case .rec2020: .bt2020NCL
+            default: nil
+            }
+            if let expected, expected != m {
+                throw AutoColorError.invalidConfiguration("ycbcrMatrix \(m.rawValue) is incompatible with \(inputProfile!.primaries.rawValue) primaries")
+            }
+        }
+        var seen = Set<Int>()
+        for g in strategy.shotGroups {
+            guard g.count >= 2 else { throw AutoColorError.invalidConfiguration("shot groups need at least two shots") }
+            for id in g {
+                guard id >= 0 else { throw AutoColorError.invalidConfiguration("shot group IDs must be nonnegative") }
+                guard seen.insert(id).inserted else { throw AutoColorError.invalidConfiguration("shot \(id) appears in more than one group") }
+            }
+        }
+        for (shot, p) in strategy.priorOverrides {
+            let v = [p.darknessIntent, p.coloredLightIntent, p.highKeyIntent, p.exposureEvidenceConfidence, p.illuminantEvidenceConfidence]
+            guard shot >= 0, v.allSatisfy({ $0.isFinite && (0...1).contains($0) }) else {
+                throw AutoColorError.invalidConfiguration("prior override for shot \(shot) out of [0,1]")
+            }
+        }
+        if let b = strategy.deviceBudget, !(b.defaultLUTSize == 17 || b.defaultLUTSize == 33) {
+            throw AutoColorError.invalidConfiguration("device budget LUT size must be 17 or 33")
+        }
         let minBudget = 1 + 6 * (strategy.optimizeUserLUTIntensity ? 11 : 10)
         guard strategy.evaluationBudget >= minBudget else {
             throw AutoColorError.invalidConfiguration("evaluationBudget must be >= \(minBudget)")

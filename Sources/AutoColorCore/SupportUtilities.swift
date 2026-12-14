@@ -46,22 +46,15 @@ package enum Hashing {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        // `read(upToCount:)` returns autoreleased buffers; drain each one, or the whole file accumulates until the caller's
+        // pool drains (a 1.8 GB source held 1.8 GB for the entire analysis).
+        var done = false
+        while !done {
+            try autoreleasepool {
+                if let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty { hasher.update(data: chunk) } else { done = true }
+            }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-/// Canonical JSON entry point (G.2). Uses sorted keys and no escaped slashes; see README for deviations.
-public struct CanonicalJSONEncoder: Sendable {
-    public init() {}
-
-    public func encode<T: Encodable>(_ value: T) throws -> Data {
-        let e = JSONEncoder()
-        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        e.nonConformingFloatEncodingStrategy = .throw
-        return try e.encode(value)
     }
 }
 

@@ -3,6 +3,10 @@ import Foundation
 /// Transfer functions (Appendix B.2 / A.2).
 public enum TransferFunction: String, Sendable, Codable, Hashable, CaseIterable {
     case linear, sRGB, rec709Power24, bt1886, pq, hlg, davinciIntermediate, appleLog, sLog3, arriLogC3, canonLog3
+    /// ACEScc (S-2014-003), pure log with a linear-ish toe below 2^-15.
+    case acesCC
+    /// ACEScct (S-2016-001), log with a linear toe.
+    case acesCCT
 }
 
 /// CPU Double reference implementations of A.2. Inputs are full-range normalized code values.
@@ -155,6 +159,51 @@ package enum Transfer {
         return 0.9 * decodeCLog3IRE(ire)
     }
 
+    // MARK: ACEScc / ACEScct
+
+    package static func encodeACEScc(_ l: Double) -> Double {
+        if l <= 0 { return (log2(0x1p-16) + 9.72) / 17.52 }
+        if l < 0x1p-15 { return (log2(0x1p-16 + l * 0.5) + 9.72) / 17.52 }
+        return (log2(l) + 9.72) / 17.52
+    }
+
+    package static func decodeACEScc(_ v: Double) -> Double {
+        if v < (9.72 - 15) / 17.52 { return (pow(2, v * 17.52 - 9.72) - 0x1p-16) * 2 }
+        if v < (log2(65504) + 9.72) / 17.52 { return pow(2, v * 17.52 - 9.72) }
+        return 65504
+    }
+
+    package static let cctXBreak = 0.0078125, cctYBreak = 0.155251141552511
+    package static let cctA = 10.5402377416545, cctB = 0.0729055341958355
+
+    package static func encodeACEScct(_ l: Double) -> Double {
+        l <= cctXBreak ? cctA * l + cctB : (log2(l) + 9.72) / 17.52
+    }
+
+    package static func decodeACEScct(_ v: Double) -> Double {
+        v <= cctYBreak ? (v - cctB) / cctA : pow(2, v * 17.52 - 9.72)
+    }
+
+    // MARK: Range conversion (limited ↔ full)
+
+    /// Video-range normalized code value → full-range normalized value for an integer bit depth.
+    package static func videoToFull(_ v: Double, bitDepth: Int) -> Double {
+        let (lo, hi) = videoRangeBounds(bitDepth: bitDepth)
+        return (v - lo) / (hi - lo)
+    }
+
+    package static func fullToVideo(_ v: Double, bitDepth: Int) -> Double {
+        let (lo, hi) = videoRangeBounds(bitDepth: bitDepth)
+        return lo + v * (hi - lo)
+    }
+
+    /// Normalized `[black, white]` of video range at a bit depth (luma/RGB levels, e.g. 64/940 for 10-bit).
+    package static func videoRangeBounds(bitDepth: Int) -> (Double, Double) {
+        let scale = Double(1 << (bitDepth - 8))
+        let maxCode = Double((1 << bitDepth) - 1)
+        return (16 * scale / maxCode, 235 * scale / maxCode)
+    }
+
     // MARK: Dispatch for per-channel (non-HDR-display) transfers
 
     /// Per-channel decode for scene-referred and SDR transfers. PQ/HLG need profile context and are handled in `InputTransform`.
@@ -171,6 +220,8 @@ package enum Transfer {
         case .canonLog3: return decodeCanonLog3(v)
         case .pq: return decodePQNits(v)
         case .hlg: return decodeHLGInvOETF(v)
+        case .acesCC: return decodeACEScc(v)
+        case .acesCCT: return decodeACEScct(v)
         }
     }
 
@@ -187,6 +238,8 @@ package enum Transfer {
         case .canonLog3: return encodeCanonLog3(l)
         case .pq: return encodePQNits(l)
         case .hlg: return encodeHLGOETF(l)
+        case .acesCC: return encodeACEScc(l)
+        case .acesCCT: return encodeACEScct(l)
         }
     }
 }

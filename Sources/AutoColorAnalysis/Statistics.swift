@@ -22,6 +22,49 @@ package enum StatisticsCalculator {
                                  values: PercentileSummary.quantiles.map { ScalarMath.orderStatistic(sorted: s, q: $0)! })
     }
 
+    /// Streaming 256-bin histogram with exact min/max (D.3).
+    package struct Histogram: Sendable {
+        package let lower: Double, upper: Double
+        package var bins = [Int](repeating: 0, count: 256)
+        package var lo = Double.infinity, hi = -Double.infinity
+        package var count = 0
+
+        package init(lower: Double, upper: Double) {
+            self.lower = lower
+            self.upper = upper
+        }
+
+        package mutating func add(_ v: Double) {
+            guard v.isFinite else { return }
+            lo = min(lo, v)
+            hi = max(hi, v)
+            let b = Int(((v - lower) / (upper - lower) * 256).rounded(.down))
+            bins[min(max(b, 0), 255)] += 1
+            count += 1
+        }
+
+        package var summary: PercentileSummary {
+            guard count > 0 else { return .empty }
+            let width = (upper - lower) / 256
+            let vals = PercentileSummary.quantiles.map { q -> Double in
+                if q >= 1 { return hi }
+                let target = max(1, Int((q * Double(count)).rounded(.up)))
+                var cum = 0
+                for (i, c) in bins.enumerated() {
+                    cum += c
+                    if cum >= target { return min(max(lower + (Double(i) + 0.5) * width, lo), hi) }
+                }
+                return hi
+            }
+            return PercentileSummary(minimum: lo, maximum: hi, values: vals)
+        }
+    }
+
+    /// D.3 log2 headroom of a linear value relative to `R_max`, clamped to `[-16, 16]`.
+    package static func headroom(_ v: Double, rMax: Double) -> Double {
+        min(max(log2(max(v, 0x1p-24) / rMax), -16), 16)
+    }
+
     /// G.5 histogram quantiles: 256 bins on [-0.25, 1.25], exact min/max at q = 0/1.
     package static func histogramSummary(_ values: [Double]) -> PercentileSummary {
         guard !values.isEmpty else { return .empty }
@@ -133,7 +176,7 @@ package enum StatisticsCalculator {
 
     /// Computes all keyframe statistics from a proxy and the full-resolution linear frame.
     package static func compute(shotID: Int, timestamp: MediaTimestamp, proxy: [SIMD3<Float>], full: [SIMD4<Float>],
-                                width: Int, height: Int, output: OutputTransform) -> KeyframeStatistics {
+                                width: Int, height: Int, output: OutputTransform, vision: VisionAnalysisResult? = nil) -> KeyframeStatistics {
         let rgb = proxy.map { SIMD3<Double>($0) }
         let luma = rgb.map(PrimaryGrade.lumaDI)
         let sortedLuma = luma.sorted()
@@ -166,18 +209,31 @@ package enum StatisticsCalculator {
         let coverage = Double(eligible.count) / Double(max(rgb.count, 1))
         let spread = ScalarMath.smoothstep(0.08, 0.25, summary.p90 - summary.p10)
         let validity = min(max(Double(eligible.count) / 256, 0), 1)
-        let priors = SceneSemanticPriors(exposureEvidenceConfidence: Float(0.5 * validity * spread),
+        // Vision only raises intents (G.5); evidence confidences stay statistical.
+        let vp = vision?.priors ?? SceneSemanticPriors()
+        let priors = SceneSemanticPriors(darknessIntent: vp.darknessIntent, coloredLightIntent: vp.coloredLightIntent,
+                                         highKeyIntent: vp.highKeyIntent,
+                                         exposureEvidenceConfidence: Float(0.5 * validity * spread),
                                          illuminantEvidenceConfidence: Float(0.5 * validity * ScalarMath.smoothstep(0.1, 0.5, coverage)))
         // Full resolution: Y_DI image, noise, clipping, samples.
         var fullLuma = [Float](repeating: 0, count: full.count)
         var clipped = 0
         var lumaD = [Double]()
         lumaD.reserveCapacity(full.count / 4 + 1)
+        var channelHist = (0..<4).map { _ in Histogram(lower: -0.25, upper: 1.25) }
+        var headHist = (0..<4).map { _ in Histogram(lower: -16, upper: 16) }
+        let rMax = output.rMax
         for (i, p) in full.enumerated() {
             let v = SIMD3<Double>(Double(p.x), Double(p.y), Double(p.z))
-            let y = PrimaryGrade.lumaDI(v)
+            let yLin = (ColorMatrices.dwgY * v).sum()
+            let y = Transfer.encodeDI(yLin)
             fullLuma[i] = Float(y)
             if i % 4 == 0 { lumaD.append(y) }
+            let lin = [v.x, v.y, v.z, yLin]
+            for c in 0..<4 {
+                channelHist[c].add(Transfer.encodeDI(lin[c]))
+                headHist[c].add(headroom(lin[c], rMax: rMax))
+            }
             if output.render(v).clipped { clipped += 1 }
         }
         return KeyframeStatistics(
@@ -186,8 +242,10 @@ package enum StatisticsCalculator {
             noise: noiseProfile(lumaDI: fullLuma, width: width, height: height),
             rgbSamples: weightedSamples(full: full, width: width, height: height),
             identityClipFraction: Double(clipped) / Double(max(full.count, 1)), priors: priors,
-            skinMaskConfidence: 0, proxyLumaDI: summary, fullResLumaDI: histogramSummary(lumaD),
+            skinMaskConfidence: vision?.skinMaskConfidence ?? 0, proxyLumaDI: summary, fullResLumaDI: histogramSummary(lumaD),
             proxyPixelCount: rgb.count, eligibleMidtonePixelCount: eligible.count, chromaVariance: chromaVar,
-            shadesOfGray: shadesOfGray(eligible))
+            shadesOfGray: shadesOfGray(eligible),
+            channelDI: channelHist.map(\.summary), headroomLog2: headHist.map(\.summary),
+            skinMask: vision?.skinMask ?? Array(repeating: 0, count: 256 * 144))
     }
 }

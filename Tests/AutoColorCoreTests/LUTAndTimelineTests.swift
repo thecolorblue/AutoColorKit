@@ -154,6 +154,10 @@ struct LUTTests {
 struct TimelineTests {
     static let prov = TimelineProvenance(sourceSHA256: String(repeating: "a", count: 64), durationSeconds: 10,
                                          inputProfile: .rec709SDR, inputNormalization: InputNormalization())
+    static let refHash = String(repeating: "c", count: 64)
+    static let refProv = TimelineProvenance(sourceSHA256: String(repeating: "a", count: 64), durationSeconds: 10,
+                                            inputProfile: .rec709SDR, inputNormalization: InputNormalization(),
+                                            referenceSHA256: refHash, referenceInterpretation: ReferenceInterpretation())
 
     static func p(_ e: Float) -> GradeParameters {
         var g = GradeParameters.identity
@@ -196,7 +200,11 @@ struct TimelineTests {
                                           GradeKeyframe(shotID: 1, timeSeconds: 8, parameters: Self.p(2))],
                               shotBoundaries: [ShotBoundary(kind: .dissolve, startSeconds: 4, endSeconds: 6, outgoingShotID: 0, incomingShotID: 1)],
                               shots: [ShotRange(id: 0, startSeconds: 0, endSeconds: 4), ShotRange(id: 1, startSeconds: 6, endSeconds: 10)],
-                              residualLUTs: [a: ref, b: ref2], shotResidualLUTMap: [0: a, 1: b], provenance: Self.prov)
+                              residualLUTs: [a: ref, b: ref2], shotResidualLUTMap: [0: a, 1: b],
+                              residualGradeFingerprints: [0: String(repeating: "d", count: 64), 1: String(repeating: "e", count: 64)],
+                              provenance: Self.refProv,
+                              residualProvenance: [0: ResidualProvenance(referenceSHA256: Self.refHash, lutSize: 17),
+                                                   1: ResidualProvenance(referenceSHA256: Self.refHash, lutSize: 17)])
         let s = try t.renderState(at: 5)
         #expect(s.parameters.exposure == 1 && s.residualMix == 0.5 && s.leftResidualLUT == a && s.rightResidualLUT == b)
         let data = try CanonicalJSONEncoder().encode(t)

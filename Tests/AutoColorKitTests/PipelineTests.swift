@@ -1,5 +1,8 @@
 @preconcurrency import AVFoundation
+import AutoColorAnalysis
+import AutoColorCore
 import AutoColorKit
+import AutoColorStrategies
 import AutoColorTestSupport
 import Foundation
 import Testing
@@ -25,7 +28,7 @@ struct PipelineTests {
         #expect(scene.shots.count == 1)
         #expect(diags.sourceSHA256 == timeline.provenance.sourceSHA256)
         try await scene.proxyStore.close()
-        await scene.recordStore.close()
+        try await scene.recordStore.close()
 
         let data = try CanonicalJSONEncoder().encode(timeline)
         let reloaded = try JSONDecoder().decode(GradeTimeline.self, from: data)

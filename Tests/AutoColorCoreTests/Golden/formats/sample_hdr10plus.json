@@ -1,0 +1,103 @@
+{
+ "JSONInfo": {
+  "HDR10plusProfile": "B",
+  "Version": "1.0"
+ },
+ "SceneInfo": [
+  {
+   "BezierCurveData": {
+    "Anchors": [
+     102,
+     205,
+     307,
+     410,
+     512,
+     614,
+     717,
+     819,
+     922
+    ],
+    "KneePointX": 0,
+    "KneePointY": 0
+   },
+   "LuminanceParameters": {
+    "MaxScl": [
+     10000,
+     9000,
+     8000
+    ]
+   },
+   "NumberOfWindows": 1,
+   "SceneFrameIndex": 0,
+   "SceneId": 0,
+   "SequenceFrameIndex": 0,
+   "TargetedSystemDisplayMaximumLuminance": 400
+  },
+  {
+   "BezierCurveData": {
+    "Anchors": [
+     102,
+     205,
+     307,
+     410,
+     512,
+     614,
+     717,
+     819,
+     922
+    ],
+    "KneePointX": 0,
+    "KneePointY": 0
+   },
+   "LuminanceParameters": {
+    "MaxScl": [
+     10000,
+     9000,
+     8000
+    ]
+   },
+   "NumberOfWindows": 1,
+   "SceneFrameIndex": 1,
+   "SceneId": 0,
+   "SequenceFrameIndex": 1,
+   "TargetedSystemDisplayMaximumLuminance": 400
+  },
+  {
+   "BezierCurveData": {
+    "Anchors": [
+     300,
+     500,
+     650,
+     760,
+     850,
+     920,
+     970
+    ],
+    "KneePointX": 400,
+    "KneePointY": 600
+   },
+   "LuminanceParameters": {
+    "MaxScl": [
+     40000,
+     40000,
+     40000
+    ]
+   },
+   "NumberOfWindows": 1,
+   "SceneFrameIndex": 0,
+   "SceneId": 1,
+   "SequenceFrameIndex": 2,
+   "TargetedSystemDisplayMaximumLuminance": 600
+  }
+ ],
+ "SceneInfoSummary": {
+  "SceneFirstFrameIndex": [
+   0,
+   2
+  ],
+  "SceneFrameNumbers": [
+   2,
+   5
+  ]
+ }
+}
