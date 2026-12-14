@@ -7,6 +7,11 @@ delivery-ready grade. It finds the shots, measures each one, solves a conservati
 it on the GPU. It also adds an optional creative look on top. Every grade it produces stays editable: it is a
 keyframed timeline you can save, reload, tweak, and export as a LUT.
 
+![Before and after: an overcast playground clip, shown as the camera original and after automatic correction with the warm-film look](Docs/images/before-after.jpg)
+
+<sub>iPhone clip, Rec.2020 HLG, delivered as Rec.709 SDR with `autocolor grade clip.mov --look warm-film --look-strength 0.8`.
+Both frames were rendered through AVFoundation.</sub>
+
 ```bash
 swift build -c release
 .build/release/autocolor grade my_clip.mov --look warm-film --look-strength 0.8
@@ -15,7 +20,7 @@ swift build -c release
 - **Swift 6, strict concurrency.** It uses only Apple frameworks (AVFoundation, Metal, CoreVideo, Vision,
   Accelerate) and has no third-party dependencies.
 - **macOS 14+ and iOS 17+** from one codebase, with one shader and one render path.
-- **209 tests in 50 suites**, with at least 80% line coverage on every library module. The color math is checked
+- **212 tests in 51 suites**, with at least 80% line coverage on every library module. The color math is checked
   against independent golden data.
 
 ---
