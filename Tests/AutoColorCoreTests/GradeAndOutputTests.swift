@@ -115,9 +115,17 @@ struct GradeAndOutputTests {
     func hdrToSDR() throws {
         let t = try OutputTransform(.recommended(input: .rec2020HLG, output: .rec709SDR))
         func code(_ y: Double) -> Double { t.render(SIMD3(repeating: y)).encoded.x }
-        // Targets measured from AVAssetImageGenerator's SDR render of an iPhone HLG clip (README).
-        for (y, target) in [(0.07, 0.227), (0.25, 0.337), (1.0, 0.518), (4.93, 0.831)] {
-            #expect(abs(code(y) - target) < 0.03, "y=\(y): \(code(y)) vs \(target)")
+        // Per-bin median luma code of AVAssetImageGenerator's SDR render of an iPhone HLG clip (IMG_0909, ~1M
+        // near-neutral pixels over five frames), keyed by scene luminance relative to reference white.
+        for (y, target) in [(0.0096, 0.098), (0.068, 0.211), (0.229, 0.336), (1.0, 0.577), (2.181, 0.756), (4.362, 0.949)] {
+            #expect(abs(code(y) - target) < 0.015, "y=\(y): \(code(y)) vs \(target)")
+        }
+        // Reference white is not capped near half code, and the 1000-nit peak reaches near-white.
+        #expect(code(1.0) > 0.56 && code(4.93) > 0.94)
+        // The luminance mapping has an exact inverse (used by the exposure solver).
+        for y in [0.001, 0.005, 0.05, 0.3, 1.0, 3.0, 8.0] {
+            let back = OutputTransform.hdrToSDRLuminanceInverse(OutputTransform.hdrToSDRLuminance(y))
+            #expect(abs(back - y) / y < 1e-9, "y=\(y) → \(back)")
         }
         #expect(code(0) == 0)
         // Monotonic, no hard clip below 2× the HLG 1000-nit peak.

@@ -15,29 +15,68 @@ package struct KeyframeConfidence: Sendable, Hashable {
     package var noiseGate: Double
 }
 
+/// The luminance domain in which exposure tiers and targets are judged.
+///
+/// The tier thresholds and targets in `AnalyticalBaselineStrategy.confidence` are calibrated for display-referred
+/// delivery where scene luminance below the A.6 knee reaches the display unchanged (SDR in, SDR out). When an HDR
+/// source is delivered as SDR, the HDR→SDR compression renders the same scene luminance much darker (0.38 DI ≈ 57%
+/// code for SDR, ≈36% through the compression), so a normally exposed HLG clip would read as overexposed. In that
+/// mode the source median is first mapped to the SDR-equivalent DI it will display at, judged there, and the target
+/// is mapped back to scene DI for the solver.
+package enum ExposureDomain: Sendable, Hashable {
+    case scene
+    case hdrToSDR
+
+    package init(output: OutputTransform) {
+        self = output.config.toneMappingMode == .hdrToSDR ? .hdrToSDR : .scene
+    }
+
+    /// Scene `Y_DI` → the DI of the display luminance it renders at.
+    package func displayDI(fromScene di: Double) -> Double {
+        switch self {
+        case .scene: return di
+        case .hdrToSDR: return Transfer.encodeDI(OutputTransform.hdrToSDRLuminance(Transfer.decodeDI(di)))
+        }
+    }
+
+    /// Display-equivalent DI → the scene `Y_DI` that renders at it.
+    package func sceneDI(fromDisplay di: Double) -> Double {
+        switch self {
+        case .scene: return di
+        case .hdrToSDR: return Transfer.encodeDI(OutputTransform.hdrToSDRLuminanceInverse(Transfer.decodeDI(di)))
+        }
+    }
+}
+
 /// Strategy 1 — deterministic analytical baseline (E.1, G.6 "Baseline without a reference").
 package struct AnalyticalBaselineStrategy: Sendable {
     package init() {}
 
-    package static func confidence(stats: KeyframeStatistics, priors p: SceneSemanticPriors) -> KeyframeConfidence {
+    /// Resolves confidence, tier, and the exposure target (in scene `Y_DI`). Tiers are classified on the median's
+    /// display-equivalent DI (see `ExposureDomain`).
+    package static func confidence(stats: KeyframeStatistics, priors p: SceneSemanticPriors,
+                                   domain: ExposureDomain = .scene) -> KeyframeConfidence {
         let lab = Oklab.fromDWG(stats.shadesOfGray)
         let castMag = (lab.y * lab.y + lab.z * lab.z).squareRoot()
         let confWB = ScalarMath.clamp(1 - Double(p.coloredLightIntent), 0.1, 1) * ScalarMath.smoothstep(0.015, 0.06, castMag)
             * ScalarMath.clamp(1 - stats.chromaVariance / 0.08, 0.2, 1)
         let cExp = Double(p.exposureEvidenceConfidence) * (1 - Double(p.darknessIntent))
         let cWB = stats.eligibleMidtonePixelCount < 16 ? 0 : confWB * Double(p.illuminantEvidenceConfidence)
-        let p50 = stats.proxyLumaDI.p50
+        let sceneP50 = stats.proxyLumaDI.p50
+        let p50 = domain.displayDI(fromScene: sceneP50)
         let dark = Double(p.darknessIntent)
-        let tier: Int, target: Double, boost: Double, shadows: Double
+        let tier: Int, displayTarget: Double, boost: Double, shadows: Double
         if p50 < 0.10 || dark >= 0.75 {
-            (tier, target, boost, shadows) = (3, p50, 0.25, 0.15)
+            (tier, displayTarget, boost, shadows) = (3, p50, 0.25, 0.15)
         } else if (p50 >= 0.10 && p50 < 0.18) || (p50 < 0.28 && dark >= 0.5) {
-            (tier, target, boost, shadows) = (2, max(p50, 0.22), 0.6, 0.25)
+            (tier, displayTarget, boost, shadows) = (2, max(p50, 0.22), 0.6, 0.25)
         } else if p50 >= 0.18 && p50 < 0.28 {
-            (tier, target, boost, shadows) = (1, 0.33, 1.2, 0.40)
+            (tier, displayTarget, boost, shadows) = (1, 0.33, 1.2, 0.40)
         } else {
-            (tier, target, boost, shadows) = (0, 0.38, 1.5, 0.35)
+            (tier, displayTarget, boost, shadows) = (0, 0.38, 1.5, 0.35)
         }
+        // Tier 3 keeps the source median exactly; the others map the display target back to scene DI.
+        let target = tier == 3 ? sceneP50 : domain.sceneDI(fromDisplay: displayTarget)
         let sigma = Double(stats.noise.shadowSigma)
         let gate = ScalarMath.clamp(1 - (sigma - 0.008) / 0.025, 0.15, 1)
         return KeyframeConfidence(priors: p, cExp: cExp, cWB: cWB, confWB: confWB, tier: tier, target: target,

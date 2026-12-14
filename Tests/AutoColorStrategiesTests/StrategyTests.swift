@@ -86,6 +86,48 @@ struct BaselineTests {
     }
 }
 
+@Suite("Exposure domain for HDR→SDR delivery")
+struct ExposureDomainTests {
+    let sdr = try! OutputTransform(OutputConfiguration(profile: .rec709SDR, referenceWhiteNits: 100, peakNits: 100, toneMappingMode: .bypass))
+    let hdrToSDR = try! OutputTransform(.recommended(input: .rec2020HLG, output: .rec709SDR))
+
+    @Test("Domain follows the output tone mapping and round-trips")
+    func roundTrip() {
+        #expect(ExposureDomain(output: sdr) == .scene)
+        #expect(ExposureDomain(output: hdrToSDR) == .hdrToSDR)
+        for di in [0.1, 0.25, 0.38, 0.5, 0.6] {
+            #expect(ExposureDomain.scene.displayDI(fromScene: di) == di)
+            #expect(abs(ExposureDomain.hdrToSDR.sceneDI(fromDisplay: ExposureDomain.hdrToSDR.displayDI(fromScene: di)) - di) < 1e-9)
+        }
+        // The tier-0 target (0.38 DI display) corresponds to roughly reference white in an HLG scene.
+        let sceneLin = Transfer.decodeDI(ExposureDomain.hdrToSDR.sceneDI(fromDisplay: 0.38))
+        #expect(sceneLin > 0.9 && sceneLin < 1.3, "\(sceneLin)")
+    }
+
+    @Test("Well-exposed HLG daylight is not pulled down when delivered as SDR")
+    func hlgDaylightNotDarkened() {
+        // Chart median ≈ 0.18 → scale so the HLG scene median sits near reference white (daylight exposure).
+        let img = Fixtures.chart().map { $0 * 4 }
+        let ev = evaluator(img, output: hdrToSDR, priors: fullEvidence)
+        let scene = AnalyticalBaselineStrategy.confidence(stats: ev.stats, priors: fullEvidence)
+        let display = AnalyticalBaselineStrategy.confidence(stats: ev.stats, priors: fullEvidence, domain: .hdrToSDR)
+        var d = [Diagnostic]()
+        let pScene = AnalyticalBaselineStrategy().solve(ev, confidence: scene, diagnostics: &d)
+        let pDisplay = AnalyticalBaselineStrategy().solve(ev, confidence: display, diagnostics: &d)
+        // Judged in scene DI the clip reads as overexposed; judged as displayed it needs at most a small trim.
+        #expect(pScene.exposure < -0.3, "scene-domain exposure \(pScene.exposure)")
+        #expect(abs(pDisplay.exposure) < 0.25, "display-domain exposure \(pDisplay.exposure)")
+    }
+
+    @Test("Underexposed HLG still brightens")
+    func hlgUnderexposed() {
+        let ev = evaluator(Fixtures.chart().map { $0 * 0.5 }, output: hdrToSDR, priors: fullEvidence)
+        let c = AnalyticalBaselineStrategy.confidence(stats: ev.stats, priors: fullEvidence, domain: .hdrToSDR)
+        var d = [Diagnostic]()
+        #expect(AnalyticalBaselineStrategy().solve(ev, confidence: c, diagnostics: &d).exposure > 0)
+    }
+}
+
 @Suite("Strategy 2 refinement and E.5 smoothing")
 struct RefinementTests {
     let output = try! OutputTransform(OutputConfiguration(profile: .rec709SDR, referenceWhiteNits: 100, peakNits: 100, toneMappingMode: .bypass))

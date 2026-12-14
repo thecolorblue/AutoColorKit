@@ -225,21 +225,23 @@ static inline float3 primary_grade_di(float3 lin, PrimaryParams p) {
 }
 
 // ---- A.6 output mapping ----
-static inline float toneCurve(float y, float rMax) {
-    float k = rMax <= 1.05f ? 0.60f : 0.80f * rMax;
+static inline float toneCurveKnee(float y, float k, float rMax) {
     return y <= k ? y : k + (rMax - k) * ((y - k) / ((y - k) + (rMax - k)));
+}
+static inline float toneCurve(float y, float rMax) {
+    return toneCurveKnee(y, rMax <= 1.05f ? 0.60f : 0.80f * rMax, rMax);
 }
 // HDR→SDR whole-range compression (mirrors OutputTransform.hdrCompress).
 static inline float hdrCompress(float y) {
-    const float scale = 0.206f, exponent = 0.73f, toe = 0.01f;
+    const float scale = 0.261f, exponent = 0.87f, toe = 0.01f;
     if (y >= toe) return scale * powr(y, exponent);
     return scale * powr(toe, exponent) * (y / toe);
 }
 // A.6 step 1 in linear DWG (OutputTransform.toneMapDWG).
 static inline float3 a6_tone_map(float3 rgb, float rMax, bool hdrToSDR) {
     float yIn = max(dot(DWG_Y, rgb), 0.0f);
-    float yMapped = hdrToSDR ? hdrCompress(yIn) : yIn;
-    float yOut = toneCurve(yMapped, rMax);
+    // HDR→SDR knee mirrors OutputTransform.HDRToSDR.knee.
+    float yOut = hdrToSDR ? toneCurveKnee(hdrCompress(yIn), 0.79f, rMax) : toneCurve(yIn, rMax);
     float3 tm = yIn > 1e-6f ? rgb * (yOut / yIn) : rgb;
     float t = sstep(0.75f * rMax, rMax, yOut);
     return mix(tm, float3(yOut), 0.35f * t);

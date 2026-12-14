@@ -218,7 +218,7 @@ package struct HybridColorStrategy: ColorCorrectionStrategy {
         var solved = [Solved]()
         for (k, s) in stats.enumerated() {
             let ev = KeyframeEvaluator(stats: s, proxy: proxies[k], output: shared.output, userLook: shared.context.userLook)
-            let c = AnalyticalBaselineStrategy.confidence(stats: s, priors: priors[k])
+            let c = AnalyticalBaselineStrategy.confidence(stats: s, priors: priors[k], domain: ExposureDomain(output: shared.output))
             let base = baselineStrategy.solve(ev, confidence: c, diagnostics: &diagnostics)
             solved.append(Solved(time: s.timestamp.seconds, reference: nil, heavy: .init(proxy: proxies[k], evaluator: ev), confidence: c,
                                  baseline: base, start: base, refined: base, final: base))
@@ -420,7 +420,8 @@ package struct HybridColorStrategy: ColorCorrectionStrategy {
         let mid = (stats.count - 1) / 2
         let ev = KeyframeEvaluator(stats: stats[mid], proxy: proxies[mid], output: shared.output, userLook: shared.context.userLook)
         var scratch = [Diagnostic]()
-        let base = AnalyticalBaselineStrategy().solve(ev, confidence: AnalyticalBaselineStrategy.confidence(stats: stats[mid], priors: priors[mid]),
+        let base = AnalyticalBaselineStrategy().solve(ev, confidence: AnalyticalBaselineStrategy.confidence(stats: stats[mid], priors: priors[mid],
+                                                                                                            domain: ExposureDomain(output: shared.output)),
                                                       diagnostics: &scratch)
         var sheet: String?
         if advisor.capabilities.supportsImages {

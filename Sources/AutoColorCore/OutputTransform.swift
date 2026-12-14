@@ -29,18 +29,25 @@ package struct OutputTransform: Sendable {
 
     /// A.6 tone curve shared by SDR/HDR.
     package static func toneCurve(_ y: Double, rMax: Double) -> Double {
-        let k = rMax <= 1.05 ? 0.60 : 0.80 * rMax
-        return y <= k ? y : k + (rMax - k) * ((y - k) / ((y - k) + (rMax - k)))
+        toneCurve(y, knee: rMax <= 1.05 ? 0.60 : 0.80 * rMax, rMax: rMax)
     }
 
-    /// HDR→SDR whole-range compression, applied to luminance before `toneCurve`.
-    /// `y' = scale * y^exponent` above `toe`, linear below it (finite slope at black, so no noise gain).
-    /// The constants fit Apple's SDR render of iPhone HLG footage: reference white → 0.206 linear (≈52% code)
-    /// and the 1000-nit HLG peak (≈4.93× reference white) → ≈0.65 before the A.6 shoulder.
+    /// A.6 shoulder with an explicit knee: identity below `knee`, rational roll-off toward `rMax` above it.
+    package static func toneCurve(_ y: Double, knee k: Double, rMax: Double) -> Double {
+        y <= k ? y : k + (rMax - k) * ((y - k) / ((y - k) + (rMax - k)))
+    }
+
+    /// HDR→SDR whole-range compression, applied to luminance before the SDR shoulder.
+    /// `y' = scale * y^exponent` above `toe`, linear below it (finite slope at black, so no noise gain), followed by
+    /// the A.6 shoulder with its knee at `knee` instead of 0.60.
+    /// The constants are a least-squares fit (RMS 0.004 code) to Apple's AVFoundation SDR render of iPhone HLG footage
+    /// over 0.004–5× reference white: reference white (HLG 0.75) → ≈57% code, and the 1000-nit HLG peak
+    /// (≈4.93× reference white) → ≈96% code.
     package enum HDRToSDR {
-        package static let scale = 0.206
-        package static let exponent = 0.73
+        package static let scale = 0.261
+        package static let exponent = 0.87
         package static let toe = 0.01
+        package static let knee = 0.79
     }
 
     package static func hdrCompress(_ y: Double) -> Double {
@@ -49,12 +56,26 @@ package struct OutputTransform: Sendable {
         return HDRToSDR.scale * pow(t, HDRToSDR.exponent) * (y / t)
     }
 
+    /// Full HDR→SDR luminance mapping: scene luminance (relative to reference white) → SDR display-linear luminance.
+    package static func hdrToSDRLuminance(_ y: Double) -> Double {
+        toneCurve(hdrCompress(max(y, 0)), knee: HDRToSDR.knee, rMax: 1)
+    }
+
+    /// Exact inverse of `hdrToSDRLuminance` for display luminance in `[0, 1)`; values at or above 1 are clamped just below.
+    package static func hdrToSDRLuminanceInverse(_ d: Double) -> Double {
+        let k = HDRToSDR.knee
+        let yd = min(max(d, 0), 1 - 1e-9)
+        let m = yd <= k ? yd : k + (1 - k) * ((yd - k) / (1 - yd))
+        let t = HDRToSDR.toe
+        let mToe = HDRToSDR.scale * pow(t, HDRToSDR.exponent)
+        return m >= mToe ? pow(m / HDRToSDR.scale, 1 / HDRToSDR.exponent) : m * t / mToe
+    }
+
     /// A.6 step 1 in linear DWG: luminance tone curve (with optional HDR→SDR compression) and highlight
     /// desaturation. Shared by the pipeline and the Look layer's `.toneMap` operators.
     package static func toneMapDWG(_ rgb: Vec3, rMax: Double, hdrToSDR: Bool) -> Vec3 {
         let yIn = max((ColorMatrices.dwgY * rgb).sum(), 0)
-        let yMapped = hdrToSDR ? hdrCompress(yIn) : yIn
-        let yOut = toneCurve(yMapped, rMax: rMax)
+        let yOut = hdrToSDR ? toneCurve(hdrCompress(yIn), knee: HDRToSDR.knee, rMax: rMax) : toneCurve(yIn, rMax: rMax)
         var tm = yIn > 1e-6 ? rgb * (yOut / yIn) : rgb
         let t = ScalarMath.smoothstep(0.75 * rMax, rMax, yOut)
         tm = simd_mix(tm, Vec3(repeating: yOut), Vec3(repeating: 0.35 * t))
